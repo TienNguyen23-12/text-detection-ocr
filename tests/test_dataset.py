@@ -1,0 +1,135 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import cv2
+import numpy as np
+
+from src.evaluation.dataset import ICDAR2015DatasetLoader
+from src.preprocessing.augmentation import DocumentAugmentor
+
+
+class ICDAR2015DatasetLoaderTests(unittest.TestCase):
+    def _create_sample_dataset(self, root: Path, use_kaggle_layout: bool = False) -> tuple[Path, Path]:
+        if use_kaggle_layout:
+            images_dir = root / "ch4_training_images"
+            gt_dir = root / "ch4_training_localization_transcription_gt"
+        else:
+            images_dir = root / "images"
+            gt_dir = root / "gt"
+
+        images_dir.mkdir(parents=True, exist_ok=True)
+        gt_dir.mkdir(parents=True, exist_ok=True)
+
+        for idx in range(1, 11):
+            width = 100 + idx * 10
+            height = 60 + idx * 5
+            img = np.full((height, width, 3), 180, dtype=np.uint8)
+            ext = ".jpg" if idx % 2 == 0 else ".png"
+            img_path = images_dir / f"img_{idx}{ext}"
+            cv2.imwrite(str(img_path), img)
+
+            gt_lines = [
+                "\ufeff10,10,50,10,50,30,10,30,HELLO,WORLD",
+                "60,15,90,15,90,35,60,35,###",
+                "20,20,20,20,20,20,20,20,DEGENERATE",
+            ]
+            gt_path = gt_dir / f"gt_img_{idx}.txt"
+            gt_path.write_text("\n".join(gt_lines), encoding="utf-8")
+
+        return images_dir, gt_dir
+
+    def test_load_from_explicit_dirs_parses_bom_commas_and_skips_degenerate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images_dir, gt_dir = self._create_sample_dataset(root, use_kaggle_layout=False)
+
+            loader = ICDAR2015DatasetLoader()
+            samples = loader.load(images_dir=images_dir, gt_dir=gt_dir)
+
+            self.assertEqual(len(samples), 10)
+            first = samples[0]
+            self.assertEqual(len(first.annotations), 2)
+            self.assertEqual(first.annotations[0].transcription, "HELLO,WORLD")
+            self.assertTrue(first.annotations[0].legible)
+            self.assertEqual(first.annotations[1].transcription, "###")
+            self.assertFalse(first.annotations[1].legible)
+
+    def test_load_auto_detects_kaggle_layout_and_splits_deterministically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._create_sample_dataset(root, use_kaggle_layout=True)
+
+            loader = ICDAR2015DatasetLoader()
+            samples = loader.load_from_root(root)
+            split_a = loader.split_samples(samples, train_ratio=0.7, val_ratio=0.2, test_ratio=0.1, seed=42)
+            split_b = loader.split_samples(samples, train_ratio=0.7, val_ratio=0.2, test_ratio=0.1, seed=42)
+
+            self.assertEqual([s.split for s in split_a], [s.split for s in split_b])
+            names_by_split = {
+                split: {s.image_path.name for s in split_a if s.split == split}
+                for split in ("train", "val", "test")
+            }
+            self.assertEqual(len(names_by_split["train"]), 7)
+            self.assertEqual(len(names_by_split["val"]), 2)
+            self.assertEqual(len(names_by_split["test"]), 1)
+            self.assertTrue(names_by_split["train"].isdisjoint(names_by_split["val"]))
+            self.assertTrue(names_by_split["train"].isdisjoint(names_by_split["test"]))
+            self.assertTrue(names_by_split["val"].isdisjoint(names_by_split["test"]))
+
+            summary = loader.summarize(split_a)
+            self.assertEqual(summary.total_images, 10)
+            self.assertEqual(summary.format_counts, {".jpg": 5, ".png": 5})
+            self.assertEqual(summary.total_annotations, 20)
+            self.assertEqual(summary.legible_annotations, 10)
+            self.assertEqual(summary.illegible_annotations, 10)
+
+            out_dir = root / "outputs"
+            summary_path, splits_path = loader.export_summary(split_a, out_dir)
+            self.assertTrue(summary_path.exists())
+            self.assertTrue(splits_path.exists())
+            parsed = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["total_images"], 10)
+
+    def test_split_rejects_invalid_ratios(self) -> None:
+        loader = ICDAR2015DatasetLoader()
+        with self.assertRaises(ValueError):
+            loader.split_samples([], train_ratio=0.6, val_ratio=0.2, test_ratio=0.1)
+
+
+class DocumentAugmentorTests(unittest.TestCase):
+    def test_resize_with_pad_and_normalize(self) -> None:
+        image = np.full((60, 120, 3), 200, dtype=np.uint8)
+        augmentor = DocumentAugmentor()
+
+        resized, scale, pad = augmentor.resize_with_pad(image, target_width=64, target_height=64)
+        self.assertEqual(resized.shape, (64, 64, 3))
+        self.assertEqual(resized.dtype, np.uint8)
+        self.assertAlmostEqual(scale, 64.0 / 120.0, places=4)
+        self.assertEqual(pad, (0, 16))
+
+        normalized = augmentor.normalize_zero_one(resized)
+        self.assertEqual(normalized.dtype, np.float32)
+        self.assertGreaterEqual(float(normalized.min()), 0.0)
+        self.assertLessEqual(float(normalized.max()), 1.0)
+
+    def test_photometric_and_degradation_augmentations_preserve_shape_and_dtype(self) -> None:
+        image = np.full((48, 64, 3), 120, dtype=np.uint8)
+        image[16:32, 16:48] = 30
+        augmentor = DocumentAugmentor()
+
+        bright = augmentor.adjust_brightness_contrast(image, alpha=1.2, beta=15.0)
+        rotated = augmentor.rotate(image, angle_deg=5.0)
+        noisy = augmentor.add_salt_pepper_noise(image, amount=0.05, seed=7)
+        blurred = augmentor.add_motion_blur(image, kernel_size=5, angle_deg=0.0)
+
+        for out in (bright, rotated, noisy, blurred):
+            self.assertEqual(out.shape, image.shape)
+            self.assertEqual(out.dtype, np.uint8)
+
+        self.assertGreater(float(bright.mean()), float(image.mean()))
+        self.assertTrue(np.any(noisy != image))
+
+
+if __name__ == "__main__":
+    unittest.main()

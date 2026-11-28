@@ -1,0 +1,22 @@
+project:
+  name: text-detection-ocr
+  environment: kaggle
+  dataset: icdar2015
+  demo_framework: PyQt6
+
+paths:
+  dataset_root: /kaggle/input/icdar2015
+  output_dir: /kaggle/working/outputs
+
+dataset:
+  train_ratio: 0.7
+  val_ratio: 0.15
+  test_ratio: 0.15
+  seed: 42
+
+training:
+  epochs: 30
+  batch_size: 8
+  learning_rate: 0.001
+  optimizer: adam
+  image_size: [640, 640]
