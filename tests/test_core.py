@@ -1,0 +1,218 @@
+import unittest
+import numpy as np
+
+from src.core.image_utils import (
+    bgr_to_rgb,
+    crop_bounding_box,
+    draw_ocr_overlay,
+    ensure_bgr,
+    ensure_uint8,
+    to_float32,
+    to_grayscale,
+)
+from src.core.interfaces import (
+    BaseEvaluator,
+    BasePreprocessor,
+    BaseTextDetector,
+    BaseTextRecognizer,
+)
+from src.core.models import (
+    BoundingBox,
+    EvaluationMetrics,
+    PipelineResult,
+    RecognizedText,
+)
+from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
+
+
+class InvertPreprocessor(BasePreprocessor):
+    @property
+    def name(self) -> str:
+        return "invert"
+
+    def process(self, image: np.ndarray) -> np.ndarray:
+        float_image = to_float32(image)
+        return ensure_uint8(255.0 - float_image)
+
+
+class StubDetector(BaseTextDetector):
+    @property
+    def name(self) -> str:
+        return "stub_detector"
+
+    def detect(self, image: np.ndarray) -> list[BoundingBox]:
+        return [
+            BoundingBox(x_min=10, y_min=10, x_max=50, y_max=30, confidence=0.95),
+            BoundingBox(x_min=200, y_min=200, x_max=220, y_max=220, confidence=0.80),
+        ]
+
+
+class EmptyDetector(BaseTextDetector):
+    @property
+    def name(self) -> str:
+        return "empty_detector"
+
+    def detect(self, image: np.ndarray) -> list[BoundingBox]:
+        return []
+
+
+class StubRecognizer(BaseTextRecognizer):
+    @property
+    def name(self) -> str:
+        return "stub_recognizer"
+
+    def recognize(self, roi_image: np.ndarray) -> tuple[str, float]:
+        mean_value = int(np.mean(roi_image))
+        return f"VAL_{mean_value}", 0.9
+
+
+class DummyEvaluator(BaseEvaluator):
+    @property
+    def name(self) -> str:
+        return "dummy_evaluator"
+
+    def evaluate(
+        self,
+        predictions: list[list[RecognizedText]],
+        ground_truths: list[list[RecognizedText]],
+        latencies_ms: list[float],
+    ) -> EvaluationMetrics:
+        return EvaluationMetrics(
+            precision=0.8,
+            recall=0.75,
+            f1_score=0.774,
+            mean_iou=0.7,
+            word_accuracy=0.85,
+            character_error_rate=0.05,
+            fps=12.5,
+        )
+
+
+class ImageUtilsTests(unittest.TestCase):
+    def test_to_float32_and_ensure_uint8_clamp_bounds(self) -> None:
+        raw = np.array([[-10.5, 0.0, 127.6, 300.2]], dtype=np.float64)
+        float_img = to_float32(raw)
+        self.assertEqual(float_img.dtype, np.float32)
+
+        clamped = ensure_uint8(float_img)
+        self.assertEqual(clamped.dtype, np.uint8)
+        np.testing.assert_array_equal(
+            clamped,
+            np.array([[0, 0, 128, 255]], dtype=np.uint8),
+        )
+
+    def test_to_grayscale_and_bgr_to_rgb_preserve_shapes(self) -> None:
+        bgr = np.zeros((16, 24, 3), dtype=np.uint8)
+        bgr[:, :, 0] = 50
+        bgr[:, :, 2] = 200
+
+        gray = to_grayscale(bgr)
+        self.assertEqual(gray.shape, (16, 24))
+        self.assertEqual(gray.dtype, np.uint8)
+
+        already_gray = to_grayscale(gray)
+        np.testing.assert_array_equal(already_gray, gray)
+
+        rgb = bgr_to_rgb(bgr)
+        self.assertEqual(rgb.shape, (16, 24, 3))
+        self.assertEqual(int(rgb[0, 0, 0]), 200)
+        self.assertEqual(int(rgb[0, 0, 2]), 50)
+
+        gray_to_rgb = bgr_to_rgb(gray)
+        self.assertEqual(gray_to_rgb.shape, (16, 24, 3))
+
+        bgra = np.zeros((16, 24, 4), dtype=np.uint8)
+        bgra[:, :, 0] = 30
+        bgra[:, :, 3] = 255
+        self.assertEqual(ensure_bgr(bgra).shape, (16, 24, 3))
+        self.assertEqual(to_grayscale(bgra).shape, (16, 24))
+        self.assertEqual(bgr_to_rgb(bgra).shape, (16, 24, 3))
+
+    def test_crop_bounding_box_clamps_and_handles_out_of_bounds(self) -> None:
+        image = np.arange(100 * 80 * 3, dtype=np.uint8).reshape((100, 80, 3))
+        valid_box = BoundingBox(x_min=-5, y_min=10, x_max=30, y_max=40, confidence=0.9)
+        cropped = crop_bounding_box(image, valid_box, padding=2)
+        self.assertIsNotNone(cropped)
+        self.assertEqual(cropped.shape, (34, 32, 3))
+
+        outside_box = BoundingBox(x_min=200, y_min=200, x_max=220, y_max=220, confidence=0.5)
+        self.assertIsNone(crop_bounding_box(image, outside_box))
+
+    def test_draw_ocr_overlay_does_not_mutate_source(self) -> None:
+        image = np.zeros((64, 64, 3), dtype=np.uint8)
+        items = [
+            RecognizedText(
+                box=BoundingBox(x_min=5, y_min=5, x_max=40, y_max=25, confidence=0.92),
+                text="TEST",
+                confidence=0.92,
+            )
+        ]
+        rendered = draw_ocr_overlay(image, items)
+        self.assertEqual(rendered.shape, image.shape)
+        self.assertEqual(int(image.sum()), 0)
+        self.assertGreater(int(rendered.sum()), 0)
+
+
+class CoreContractsAndPipelineTests(unittest.TestCase):
+    def test_bounding_box_validation_and_derived_properties(self) -> None:
+        box = BoundingBox(x_min=10, y_min=20, x_max=50, y_max=40, confidence=0.88)
+        self.assertEqual(box.width, 40)
+        self.assertEqual(box.height, 20)
+        self.assertEqual(box.area, 800)
+        self.assertEqual(box.as_xyxy(), (10, 20, 50, 40))
+
+        with self.assertRaises(ValueError):
+            BoundingBox(x_min=50, y_min=20, x_max=10, y_max=40, confidence=0.5)
+
+        with self.assertRaises(ValueError):
+            BoundingBox(x_min=10, y_min=20, x_max=50, y_max=40, confidence=1.5)
+
+    def test_pipeline_runs_end_to_end_with_artifacts_and_skips_oob_roi(self) -> None:
+        image = np.full((60, 80, 3), 100, dtype=np.uint8)
+        pipeline = TextDetectionOCRPipeline(
+            preprocessors=[InvertPreprocessor()],
+            detector=StubDetector(),
+            recognizer=StubRecognizer(),
+            roi_preprocessors=[InvertPreprocessor()],
+            roi_padding_px=2,
+        )
+        result = pipeline.run(image)
+
+        self.assertIsInstance(result, PipelineResult)
+        self.assertEqual(len(result.artifacts), 3)
+        self.assertEqual(result.artifacts[0].stage_name, "preprocess:invert")
+        self.assertEqual(result.artifacts[1].stage_name, "roi_0:invert")
+        self.assertEqual(result.artifacts[2].stage_name, "detection:stub_detector")
+        self.assertEqual(len(result.detections), 1)
+        self.assertEqual(result.detections[0].text, "VAL_100")
+        self.assertGreaterEqual(result.elapsed_ms, 0.0)
+
+    def test_pipeline_returns_empty_detections_when_none_found(self) -> None:
+        image = np.zeros((40, 40, 3), dtype=np.uint8)
+        pipeline = TextDetectionOCRPipeline(
+            preprocessors=[],
+            detector=EmptyDetector(),
+            recognizer=StubRecognizer(),
+        )
+        result = pipeline.run(image)
+        self.assertEqual(result.detections, [])
+        self.assertEqual(len(result.artifacts), 1)
+
+    def test_pipeline_rejects_empty_image(self) -> None:
+        pipeline = TextDetectionOCRPipeline(
+            preprocessors=[],
+            detector=EmptyDetector(),
+            recognizer=StubRecognizer(),
+        )
+        with self.assertRaises(ValueError):
+            pipeline.run(np.array([], dtype=np.uint8))
+
+    def test_evaluator_returns_metrics(self) -> None:
+        evaluator = DummyEvaluator()
+        metrics = evaluator.evaluate([], [], [])
+        self.assertAlmostEqual(metrics.f1_score, 0.774)
+        self.assertAlmostEqual(metrics.fps, 12.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

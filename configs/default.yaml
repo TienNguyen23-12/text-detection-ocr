@@ -1,0 +1,26 @@
+project:
+  name: text-detection-ocr
+  dataset: icdar2015
+  demo_framework: PyQt6
+
+preprocessing:
+  clahe_clip_limit: 2.0
+  clahe_tile_grid_size: [8, 8]
+  median_kernel_size: 3
+  bilateral_diameter: 5
+  bilateral_sigma_color: 50.0
+  bilateral_sigma_space: 50.0
+
+detection:
+  input_width: 640
+  input_height: 640
+  confidence_threshold: 0.5
+  nms_threshold: 0.4
+
+recognition:
+  roi_height: 32
+  roi_padding_px: 4
+  language: eng
+
+evaluation:
+  iou_threshold: 0.5
