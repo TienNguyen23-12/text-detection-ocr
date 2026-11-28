@@ -1,0 +1,135 @@
+import unittest
+import cv2
+import numpy as np
+
+from src.preprocessing.binarization import (
+    AdaptiveThresholdPreprocessor,
+    MorphologyCleanupPreprocessor,
+    OtsuThresholdPreprocessor,
+)
+from src.preprocessing.contrast import (
+    ClaheContrastPreprocessor,
+    HomomorphicIlluminationPreprocessor,
+)
+from src.preprocessing.denoise import (
+    BilateralDenoisePreprocessor,
+    MedianDenoisePreprocessor,
+)
+from src.preprocessing.geometry import DeskewPreprocessor
+
+
+class DenoiseTests(unittest.TestCase):
+    def test_median_denoise_suppresses_salt_and_pepper_impulses(self) -> None:
+        clean = np.full((32, 32), 120, dtype=np.uint8)
+        noisy = clean.copy()
+        noisy[5, 5] = 255
+        noisy[15, 20] = 0
+
+        denoiser = MedianDenoisePreprocessor(kernel_size=3)
+        output = denoiser.process(noisy)
+
+        self.assertEqual(output.dtype, np.uint8)
+        self.assertEqual(output.shape, noisy.shape)
+        self.assertEqual(int(output[5, 5]), 120)
+        self.assertEqual(int(output[15, 20]), 120)
+
+    def test_bilateral_denoise_preserves_color_shape_and_dtype(self) -> None:
+        bgr = np.full((24, 24, 3), 100, dtype=np.uint8)
+        bgr[:, 12:, 2] = 200
+        denoiser = BilateralDenoisePreprocessor(diameter=5, sigma_color=40.0, sigma_space=40.0)
+        output = denoiser.process(bgr)
+
+        self.assertEqual(output.shape, bgr.shape)
+        self.assertEqual(output.dtype, np.uint8)
+
+    def test_denoise_rejects_invalid_kernel(self) -> None:
+        with self.assertRaises(ValueError):
+            MedianDenoisePreprocessor(kernel_size=4)
+
+
+class ContrastTests(unittest.TestCase):
+    def test_clahe_expands_low_contrast_dynamic_range(self) -> None:
+        low_contrast = np.zeros((40, 40, 3), dtype=np.uint8)
+        low_contrast[:, :] = (90, 90, 90)
+        low_contrast[10:30, 10:30] = (105, 105, 105)
+
+        clahe = ClaheContrastPreprocessor(clip_limit=3.0, tile_grid_size=(4, 4))
+        output = clahe.process(low_contrast)
+
+        self.assertEqual(output.shape, low_contrast.shape)
+        self.assertEqual(output.dtype, np.uint8)
+        self.assertGreater(int(output.max() - output.min()), int(low_contrast.max() - low_contrast.min()))
+
+    def test_homomorphic_handles_uneven_illumination_and_flat_image(self) -> None:
+        y_coords, x_coords = np.mgrid[0:32, 0:32]
+        illumination = 0.2 + 0.8 * (x_coords / 31.0)
+        reflectance = np.full((32, 32), 200.0)
+        reflectance[10:22, 8:24] = 60.0
+        uneven = np.clip(illumination * reflectance, 0, 255).astype(np.uint8)
+
+        homomorphic = HomomorphicIlluminationPreprocessor(gamma_low=0.5, gamma_high=1.5, cutoff=8.0)
+        output = homomorphic.process(uneven)
+
+        self.assertEqual(output.shape, uneven.shape)
+        self.assertEqual(output.dtype, np.uint8)
+
+        flat = np.full((16, 16), 128, dtype=np.uint8)
+        flat_out = homomorphic.process(flat)
+        np.testing.assert_array_equal(flat_out, flat)
+
+
+class BinarizationAndMorphologyTests(unittest.TestCase):
+    def test_otsu_and_adaptive_produce_binary_uint8_masks(self) -> None:
+        img = np.full((32, 32), 230, dtype=np.uint8)
+        img[8:24, 8:24] = 30
+
+        otsu = OtsuThresholdPreprocessor(invert=True)
+        otsu_mask = otsu.process(img)
+        self.assertEqual(otsu_mask.dtype, np.uint8)
+        self.assertEqual(set(np.unique(otsu_mask).tolist()), {0, 255})
+        self.assertEqual(int(otsu_mask[16, 16]), 255)
+
+        adaptive = AdaptiveThresholdPreprocessor(block_size=11, c_offset=2, invert=True)
+        adaptive_mask = adaptive.process(img)
+        self.assertEqual(adaptive_mask.dtype, np.uint8)
+        self.assertTrue(set(np.unique(adaptive_mask).tolist()).issubset({0, 255}))
+
+    def test_morphology_cleanup_removes_isolated_specks(self) -> None:
+        mask = np.zeros((32, 32), dtype=np.uint8)
+        mask[10:20, 10:20] = 255
+        mask[2, 2] = 255
+
+        opener = MorphologyCleanupPreprocessor(operation="open", kernel_size=(3, 3))
+        cleaned = opener.process(mask)
+        self.assertEqual(int(cleaned[2, 2]), 0)
+        self.assertEqual(int(cleaned[15, 15]), 255)
+
+    def test_morphology_rejects_unknown_operation(self) -> None:
+        with self.assertRaises(ValueError):
+            MorphologyCleanupPreprocessor(operation="unknown")
+
+
+class GeometryTests(unittest.TestCase):
+    def test_deskew_corrects_rotated_text_block_and_handles_blank_image(self) -> None:
+        canvas = np.full((120, 260), 255, dtype=np.uint8)
+        cv2.putText(canvas, "HCMUTE TEXT OCR", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 0, 2)
+        deskewer = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
+
+        for rotation_deg in (12.0, -12.0):
+            matrix = cv2.getRotationMatrix2D((130, 60), rotation_deg, 1.0)
+            skewed = cv2.warpAffine(canvas, matrix, (260, 120), borderValue=255)
+            corrected = deskewer.process(skewed)
+
+            self.assertEqual(corrected.shape, skewed.shape)
+            self.assertEqual(corrected.dtype, np.uint8)
+            self.assertLess(
+                abs(deskewer.estimate_skew_angle(corrected)),
+                abs(deskewer.estimate_skew_angle(skewed)),
+            )
+
+        blank = np.full((40, 40), 255, dtype=np.uint8)
+        np.testing.assert_array_equal(deskewer.process(blank), blank)
+
+
+if __name__ == "__main__":
+    unittest.main()
