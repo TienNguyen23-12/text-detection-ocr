@@ -1,11 +1,20 @@
 project:
   name: text-detection-ocr
   environment: kaggle
-  dataset: icdar2015
   demo_framework: PyQt6
 
+datasets:
+  - name: icdar2015
+    format: icdar
+    root: /kaggle/input/icdar2015
+  - name: sroie2019
+    format: sroie
+    root: /kaggle/input/sroie-datasetv2
+  - name: funsd
+    format: funsd
+    root: /kaggle/input/funsdform-understanding-noisy-scanned-documents
+
 paths:
-  dataset_root: /kaggle/input/icdar2015
   output_dir: /kaggle/working/outputs
 
 dataset:
@@ -16,7 +25,7 @@ dataset:
 
 training:
   epochs: 30
-  batch_size: 8
+  batch_size: 32
   learning_rate: 0.001
   optimizer: adam
-  image_size: [640, 640]
+  patch_size: [32, 64]

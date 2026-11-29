@@ -2,7 +2,7 @@ import csv
 import json
 import random
 from collections import Counter
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -27,6 +27,7 @@ class DatasetSample:
     height: int
     extension: str
     annotations: list[TextAnnotation]
+    source: str = "icdar2015"
 
 
 @dataclass(frozen=True)
@@ -41,35 +42,68 @@ class DatasetSummary:
     max_width: int
     min_height: int
     max_height: int
+    source_counts: dict[str, int] = field(default_factory=dict)
 
 
 class ICDAR2015DatasetLoader:
     _IMAGE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset({".jpg", ".jpeg", ".png", ".bmp"})
-    _LAYOUT_CANDIDATES = (
-        ("ch4_training_images", "ch4_training_localization_transcription_gt"),
-        ("ch4_test_images", "Challenge4_Test_Task1_GT"),
-        ("train/images", "train/gt"),
-        ("images", "gt"),
+    _LAYOUT_CANDIDATES: ClassVar[tuple[tuple[str, str, str], ...]] = (
+        ("ch4_training_images", "ch4_training_localization_transcription_gt", "icdar2015"),
+        ("ch4_test_images", "Challenge4_Test_Task1_GT", "icdar2015"),
+        ("train/images", "train/gt", "icdar2015"),
+        ("SROIE2019/train/img", "SROIE2019/train/box", "sroie2019"),
+        ("SROIE2019/test/img", "SROIE2019/test/box", "sroie2019"),
+        ("train/img", "train/box", "sroie2019"),
+        ("test/img", "test/box", "sroie2019"),
+        ("img", "box", "sroie2019"),
+        ("dataset/training_data/images", "dataset/training_data/annotations", "funsd"),
+        ("dataset/testing_data/images", "dataset/testing_data/annotations", "funsd"),
+        ("training_data/images", "training_data/annotations", "funsd"),
+        ("testing_data/images", "testing_data/annotations", "funsd"),
+        ("images", "annotations", "funsd"),
+        ("images", "gt", "icdar2015"),
     )
 
-    def load_from_root(self, root_dir: Path, split: str = "unassigned") -> list[DatasetSample]:
+    def load_from_root(
+        self,
+        root_dir: Path,
+        split: str = "unassigned",
+        source: str | None = None,
+    ) -> list[DatasetSample]:
         root = Path(root_dir)
         if not root.exists():
             raise FileNotFoundError(f"Dataset root does not exist: {root}")
 
-        for img_rel, gt_rel in self._LAYOUT_CANDIDATES:
+        for img_rel, gt_rel, detected_source in self._LAYOUT_CANDIDATES:
             images_dir = root / img_rel
             gt_dir = root / gt_rel
             if images_dir.is_dir() and gt_dir.is_dir():
-                return self.load(images_dir=images_dir, gt_dir=gt_dir, split=split)
+                resolved_source = detected_source if source is None else source
+                return self.load(
+                    images_dir=images_dir,
+                    gt_dir=gt_dir,
+                    split=split,
+                    source=resolved_source,
+                )
 
-        raise FileNotFoundError(f"Could not detect ICDAR2015 image/gt layout under: {root}")
+        raise FileNotFoundError(f"Could not detect supported dataset image/gt layout under: {root}")
+
+    def load_multiple(
+        self,
+        sources: list[tuple[str, Path]],
+        split: str = "unassigned",
+    ) -> list[DatasetSample]:
+        combined: list[DatasetSample] = []
+        for source_name, root_dir in sources:
+            combined.extend(self.load_from_root(root_dir=root_dir, split=split, source=source_name))
+        return combined
 
     def load(
         self,
         images_dir: Path,
         gt_dir: Path | None = None,
         split: str = "unassigned",
+        source: str = "icdar2015",
     ) -> list[DatasetSample]:
         images_path = Path(images_dir)
         if not images_path.is_dir():
@@ -96,12 +130,32 @@ class ICDAR2015DatasetLoader:
                     height=height,
                     extension=image_path.suffix.lower(),
                     annotations=annotations,
+                    source=source,
                 )
             )
         return samples
 
     def parse_ground_truth(self, gt_path: Path) -> list[TextAnnotation]:
-        content = Path(gt_path).read_text(encoding="utf-8-sig")
+        path = Path(gt_path)
+        if path.suffix.lower() == ".json":
+            return self.parse_funsd_ground_truth(path)
+        return self._parse_quad_ground_truth(path)
+
+    def parse_funsd_ground_truth(self, gt_path: Path) -> list[TextAnnotation]:
+        payload = json.loads(Path(gt_path).read_text(encoding="utf-8-sig"))
+        form_items = payload.get("form", [])
+        annotations: list[TextAnnotation] = []
+        for item in form_items:
+            words = item.get("words")
+            entries = words if isinstance(words, list) and words else [item]
+            for entry in entries:
+                annotation = self._parse_xyxy_entry(entry)
+                if annotation is not None:
+                    annotations.append(annotation)
+        return annotations
+
+    def _parse_quad_ground_truth(self, gt_path: Path) -> list[TextAnnotation]:
+        content = gt_path.read_text(encoding="utf-8-sig")
         annotations: list[TextAnnotation] = []
         for raw_line in content.splitlines():
             line = raw_line.strip()
@@ -139,6 +193,33 @@ class ICDAR2015DatasetLoader:
             )
         return annotations
 
+    def _parse_xyxy_entry(self, entry: dict[str, object]) -> TextAnnotation | None:
+        raw_box = entry.get("box")
+        if not isinstance(raw_box, list) or len(raw_box) != 4:
+            return None
+        try:
+            x_min, y_min, x_max, y_max = (int(float(value)) for value in raw_box)
+        except (TypeError, ValueError):
+            return None
+        if x_max <= x_min or y_max <= y_min:
+            return None
+        raw_text = entry.get("text", "")
+        transcription = str(raw_text).strip()
+        legible = bool(transcription and transcription != "###")
+        polygon = ((x_min, y_min), (x_max, y_min), (x_max, y_max), (x_min, y_max))
+        return TextAnnotation(
+            box=BoundingBox(
+                x_min=x_min,
+                y_min=y_min,
+                x_max=x_max,
+                y_max=y_max,
+                confidence=1.0,
+                polygon=polygon,
+            ),
+            transcription=transcription,
+            legible=legible,
+        )
+
     def split_samples(
         self,
         samples: list[DatasetSample],
@@ -155,7 +236,7 @@ class ICDAR2015DatasetLoader:
         if not samples:
             return []
 
-        ordered = sorted(samples, key=lambda item: item.image_path.name)
+        ordered = sorted(samples, key=lambda item: (item.source, item.image_path.name))
         rng = random.Random(seed)
         rng.shuffle(ordered)
 
@@ -187,10 +268,12 @@ class ICDAR2015DatasetLoader:
                 max_width=0,
                 min_height=0,
                 max_height=0,
+                source_counts={},
             )
 
         split_counts = dict(Counter(sample.split for sample in samples))
         format_counts = dict(Counter(sample.extension for sample in samples))
+        source_counts = dict(Counter(sample.source for sample in samples))
         all_annotations = [ann for sample in samples for ann in sample.annotations]
         legible_count = sum(1 for ann in all_annotations if ann.legible)
         widths = [sample.width for sample in samples]
@@ -207,6 +290,7 @@ class ICDAR2015DatasetLoader:
             max_width=max(widths),
             min_height=min(heights),
             max_height=max(heights),
+            source_counts=source_counts,
         )
 
     def export_summary(self, samples: list[DatasetSample], output_dir: Path) -> tuple[Path, Path]:
@@ -220,11 +304,14 @@ class ICDAR2015DatasetLoader:
         splits_file = out_path / "dataset_splits.csv"
         with splits_file.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["image_name", "split", "width", "height", "extension", "box_count", "legible_count"])
+            writer.writerow(
+                ["source", "image_name", "split", "width", "height", "extension", "box_count", "legible_count"]
+            )
             for sample in samples:
                 legible_count = sum(1 for ann in sample.annotations if ann.legible)
                 writer.writerow(
                     [
+                        sample.source,
                         sample.image_path.name,
                         sample.split,
                         sample.width,
@@ -243,6 +330,7 @@ class ICDAR2015DatasetLoader:
         candidates = (
             gt_root / f"gt_{image_path.stem}.txt",
             gt_root / f"{image_path.stem}.txt",
+            gt_root / f"{image_path.stem}.json",
         )
         for candidate in candidates:
             if candidate.is_file():

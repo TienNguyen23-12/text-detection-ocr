@@ -97,6 +97,61 @@ class ICDAR2015DatasetLoaderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             loader.split_samples([], train_ratio=0.6, val_ratio=0.2, test_ratio=0.1)
 
+    def test_load_multiple_supports_icdar_sroie_and_funsd_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icdar_root = root / "icdar"
+            self._create_sample_dataset(icdar_root, use_kaggle_layout=True)
+
+            sroie_img_dir = root / "sroie" / "train" / "img"
+            sroie_box_dir = root / "sroie" / "train" / "box"
+            sroie_img_dir.mkdir(parents=True)
+            sroie_box_dir.mkdir(parents=True)
+            cv2.imwrite(str(sroie_img_dir / "receipt_1.jpg"), np.full((80, 120, 3), 240, dtype=np.uint8))
+            (sroie_box_dir / "receipt_1.txt").write_text(
+                "5,10,60,10,60,25,5,25,TOTAL 50.00\n",
+                encoding="utf-8",
+            )
+
+            funsd_img_dir = root / "funsd" / "training_data" / "images"
+            funsd_ann_dir = root / "funsd" / "training_data" / "annotations"
+            funsd_img_dir.mkdir(parents=True)
+            funsd_ann_dir.mkdir(parents=True)
+            cv2.imwrite(str(funsd_img_dir / "form_1.png"), np.full((100, 140, 3), 255, dtype=np.uint8))
+            funsd_payload = {
+                "form": [
+                    {
+                        "box": [10, 10, 90, 30],
+                        "text": "DATE 2026",
+                        "words": [
+                            {"box": [10, 10, 45, 30], "text": "DATE"},
+                            {"box": [50, 10, 90, 30], "text": "2026"},
+                            {"box": [20, 20, 20, 20], "text": "BAD"},
+                        ],
+                    },
+                    {"box": [10, 40, 80, 60], "text": "", "words": []},
+                ]
+            }
+            (funsd_ann_dir / "form_1.json").write_text(json.dumps(funsd_payload), encoding="utf-8")
+
+            loader = ICDAR2015DatasetLoader()
+            combined = loader.load_multiple(
+                [
+                    ("icdar2015", icdar_root),
+                    ("sroie2019", root / "sroie"),
+                    ("funsd", root / "funsd"),
+                ]
+            )
+            summary = loader.summarize(combined)
+
+            self.assertEqual(summary.total_images, 12)
+            self.assertEqual(summary.source_counts, {"icdar2015": 10, "sroie2019": 1, "funsd": 1})
+            sroie_sample = next(sample for sample in combined if sample.source == "sroie2019")
+            funsd_sample = next(sample for sample in combined if sample.source == "funsd")
+            self.assertEqual(sroie_sample.annotations[0].transcription, "TOTAL 50.00")
+            self.assertEqual([ann.transcription for ann in funsd_sample.annotations], ["DATE", "2026", ""])
+            self.assertFalse(funsd_sample.annotations[2].legible)
+
 
 class DocumentAugmentorTests(unittest.TestCase):
     def test_resize_with_pad_and_normalize(self) -> None:
