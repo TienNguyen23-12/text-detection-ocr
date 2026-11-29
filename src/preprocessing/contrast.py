@@ -2,7 +2,16 @@ import cv2
 import numpy as np
 
 from src.core.image_utils import ensure_uint8, to_float32
-from src.preprocessing.base import LuminancePreprocessor
+from src.preprocessing.base import LuminancePreprocessor, compute_gaussian_kernel_size
+
+
+class HistogramEqualizationPreprocessor(LuminancePreprocessor):
+    @property
+    def name(self) -> str:
+        return "histogram_equalization"
+
+    def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
+        return cv2.equalizeHist(channel)
 
 
 class ClaheContrastPreprocessor(LuminancePreprocessor):
@@ -76,3 +85,31 @@ class HomomorphicIlluminationPreprocessor(LuminancePreprocessor):
         distance_sq = (grid_u ** 2) + (grid_v ** 2)
         exponent = -self._slope_c * (distance_sq / (self._cutoff ** 2))
         return (self._gamma_high - self._gamma_low) * (1.0 - np.exp(exponent)) + self._gamma_low
+
+
+class UnsharpMaskPreprocessor(LuminancePreprocessor):
+    def __init__(self, sigma: float = 1.0, weight_k: float = 1.0) -> None:
+        if sigma <= 0.0:
+            raise ValueError(f"Unsharp sigma must be > 0, got {sigma}")
+        if weight_k <= 0.0:
+            raise ValueError(f"Unsharp weight_k must be > 0, got {weight_k}")
+        self._sigma = sigma
+        self._weight_k = weight_k
+        self._kernel_size = compute_gaussian_kernel_size(sigma)
+
+    @property
+    def name(self) -> str:
+        return "highboost" if self._weight_k > 1.0 else "unsharp_mask"
+
+    def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
+        float_channel = to_float32(channel)
+        blurred = cv2.GaussianBlur(
+            float_channel,
+            (self._kernel_size, self._kernel_size),
+            sigmaX=self._sigma,
+            sigmaY=self._sigma,
+            borderType=cv2.BORDER_REFLECT,
+        )
+        detail_mask = float_channel - blurred
+        sharpened = float_channel + (self._weight_k * detail_mask)
+        return ensure_uint8(sharpened)

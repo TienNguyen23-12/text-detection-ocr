@@ -1,9 +1,24 @@
 from abc import abstractmethod
-import cv2
+import math
 import numpy as np
 
-from src.core.image_utils import ensure_bgr, ensure_uint8, to_grayscale, validate_image
+from src.core.image_utils import (
+    bgr_to_hsi,
+    ensure_bgr,
+    ensure_uint8,
+    hsi_to_bgr,
+    to_float32,
+    to_grayscale,
+    validate_image,
+)
 from src.core.interfaces import BasePreprocessor
+
+
+def compute_gaussian_kernel_size(sigma: float) -> int:
+    if sigma <= 0.0:
+        raise ValueError(f"sigma must be > 0, got {sigma}")
+    size = max(3, int(math.ceil(6.0 * sigma)))
+    return size if size % 2 == 1 else size + 1
 
 
 class LuminancePreprocessor(BasePreprocessor):
@@ -14,11 +29,10 @@ class LuminancePreprocessor(BasePreprocessor):
             return ensure_uint8(self._process_luminance(gray))
 
         bgr = ensure_bgr(image)
-        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
-        l_channel, a_channel, b_channel = cv2.split(lab)
-        processed_l = ensure_uint8(self._process_luminance(l_channel))
-        merged = cv2.merge([processed_l, a_channel, b_channel])
-        return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+        hue, saturation, intensity = bgr_to_hsi(bgr)
+        intensity_u8 = ensure_uint8(intensity * 255.0)
+        processed_u8 = ensure_uint8(self._process_luminance(intensity_u8))
+        return hsi_to_bgr(hue, saturation, to_float32(processed_u8) / 255.0)
 
     @abstractmethod
     def _process_luminance(self, channel: np.ndarray) -> np.ndarray:

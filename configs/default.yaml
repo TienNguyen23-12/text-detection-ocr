@@ -4,12 +4,15 @@ project:
   demo_framework: PyQt6
 
 preprocessing:
+  median_kernel_size: 3
+  gaussian_sigma: 1.0
   clahe_clip_limit: 2.0
   clahe_tile_grid_size: [8, 8]
-  median_kernel_size: 3
-  bilateral_diameter: 5
-  bilateral_sigma_color: 50.0
-  bilateral_sigma_space: 50.0
+  homomorphic_gamma_low: 0.5
+  homomorphic_gamma_high: 1.5
+  homomorphic_cutoff: 30.0
+  unsharp_sigma: 1.0
+  unsharp_weight: 1.0
 
 detection:
   input_width: 640

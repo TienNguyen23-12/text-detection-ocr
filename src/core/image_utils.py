@@ -51,6 +51,82 @@ def bgr_to_rgb(image: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(ensure_bgr(image), cv2.COLOR_BGR2RGB)
 
 
+def bgr_to_hsi(image: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    bgr = to_float32(ensure_bgr(image)) / 255.0
+    blue = bgr[:, :, 0]
+    green = bgr[:, :, 1]
+    red = bgr[:, :, 2]
+
+    rgb_sum = red + green + blue
+    intensity = (rgb_sum / 3.0).astype(np.float32)
+
+    min_rgb = np.minimum(np.minimum(red, green), blue)
+    safe_sum = np.where(rgb_sum > 1e-8, rgb_sum, 1.0)
+    saturation = np.where(rgb_sum > 1e-8, 1.0 - (3.0 * min_rgb / safe_sum), 0.0)
+    saturation = np.clip(saturation, 0.0, 1.0).astype(np.float32)
+
+    numerator = 0.5 * ((red - green) + (red - blue))
+    radicand = np.maximum(((red - green) ** 2) + ((red - blue) * (green - blue)), 0.0)
+    denominator = np.sqrt(radicand)
+    safe_denom = np.where(denominator > 1e-8, denominator, 1.0)
+    cos_theta = np.where(denominator > 1e-8, numerator / safe_denom, 0.0)
+    theta = np.arccos(np.clip(cos_theta, -1.0, 1.0))
+    hue = np.where(blue <= green, theta, (2.0 * np.pi) - theta).astype(np.float32)
+    return hue, saturation, intensity
+
+
+def hsi_to_bgr(
+    hue: np.ndarray,
+    saturation: np.ndarray,
+    intensity: np.ndarray,
+) -> np.ndarray:
+    h = np.mod(hue.astype(np.float32), 2.0 * np.pi)
+    s = np.clip(saturation.astype(np.float32), 0.0, 1.0)
+    i = np.clip(intensity.astype(np.float32), 0.0, 1.0)
+
+    red = np.zeros_like(i, dtype=np.float32)
+    green = np.zeros_like(i, dtype=np.float32)
+    blue = np.zeros_like(i, dtype=np.float32)
+
+    two_pi_over_3 = 2.0 * np.pi / 3.0
+    four_pi_over_3 = 4.0 * np.pi / 3.0
+    pi_over_3 = np.pi / 3.0
+
+    sector_1 = h < two_pi_over_3
+    sector_2 = (h >= two_pi_over_3) & (h < four_pi_over_3)
+    sector_3 = ~(sector_1 | sector_2)
+
+    if np.any(sector_1):
+        h1 = h[sector_1]
+        s1 = s[sector_1]
+        i1 = i[sector_1]
+        b1 = i1 * (1.0 - s1)
+        r1 = i1 * (1.0 + (s1 * np.cos(h1)) / np.cos(pi_over_3 - h1))
+        g1 = (3.0 * i1) - (r1 + b1)
+        red[sector_1], green[sector_1], blue[sector_1] = r1, g1, b1
+
+    if np.any(sector_2):
+        h2 = h[sector_2] - two_pi_over_3
+        s2 = s[sector_2]
+        i2 = i[sector_2]
+        r2 = i2 * (1.0 - s2)
+        g2 = i2 * (1.0 + (s2 * np.cos(h2)) / np.cos(pi_over_3 - h2))
+        b2 = (3.0 * i2) - (r2 + g2)
+        red[sector_2], green[sector_2], blue[sector_2] = r2, g2, b2
+
+    if np.any(sector_3):
+        h3 = h[sector_3] - four_pi_over_3
+        s3 = s[sector_3]
+        i3 = i[sector_3]
+        g3 = i3 * (1.0 - s3)
+        b3 = i3 * (1.0 + (s3 * np.cos(h3)) / np.cos(pi_over_3 - h3))
+        r3 = (3.0 * i3) - (g3 + b3)
+        red[sector_3], green[sector_3], blue[sector_3] = r3, g3, b3
+
+    bgr = np.stack([blue, green, red], axis=-1)
+    return ensure_uint8(np.clip(bgr, 0.0, 1.0) * 255.0)
+
+
 def crop_bounding_box(
     image: np.ndarray,
     box: BoundingBox,

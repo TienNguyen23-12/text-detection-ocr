@@ -91,6 +91,20 @@ class DocumentAugmentor:
         noisy[pepper_mask] = 0
         return noisy
 
+    def add_gaussian_noise(
+        self,
+        image: np.ndarray,
+        mean: float = 0.0,
+        sigma: float = 15.0,
+        seed: int | None = None,
+    ) -> np.ndarray:
+        validate_image(image)
+        if sigma < 0.0:
+            raise ValueError(f"Gaussian noise sigma must be >= 0, got {sigma}")
+        rng = np.random.default_rng(seed)
+        noise = rng.normal(loc=mean, scale=sigma, size=image.shape).astype(np.float32)
+        return ensure_uint8(to_float32(image) + noise)
+
     def add_motion_blur(
         self,
         image: np.ndarray,

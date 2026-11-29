@@ -121,14 +121,16 @@ class DocumentAugmentorTests(unittest.TestCase):
         bright = augmentor.adjust_brightness_contrast(image, alpha=1.2, beta=15.0)
         rotated = augmentor.rotate(image, angle_deg=5.0)
         noisy = augmentor.add_salt_pepper_noise(image, amount=0.05, seed=7)
+        gaussian_noisy = augmentor.add_gaussian_noise(image, mean=0.0, sigma=12.0, seed=7)
         blurred = augmentor.add_motion_blur(image, kernel_size=5, angle_deg=0.0)
 
-        for out in (bright, rotated, noisy, blurred):
+        for out in (bright, rotated, noisy, gaussian_noisy, blurred):
             self.assertEqual(out.shape, image.shape)
             self.assertEqual(out.dtype, np.uint8)
 
         self.assertGreater(float(bright.mean()), float(image.mean()))
         self.assertTrue(np.any(noisy != image))
+        self.assertTrue(np.any(gaussian_noisy != image))
 
 
 if __name__ == "__main__":

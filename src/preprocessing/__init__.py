@@ -1,5 +1,5 @@
 from src.preprocessing.augmentation import DocumentAugmentor
-from src.preprocessing.base import LuminancePreprocessor
+from src.preprocessing.base import LuminancePreprocessor, compute_gaussian_kernel_size
 from src.preprocessing.binarization import (
     AdaptiveThresholdPreprocessor,
     MorphologyCleanupPreprocessor,
@@ -7,23 +7,28 @@ from src.preprocessing.binarization import (
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
+    HistogramEqualizationPreprocessor,
     HomomorphicIlluminationPreprocessor,
+    UnsharpMaskPreprocessor,
 )
 from src.preprocessing.denoise import (
-    BilateralDenoisePreprocessor,
+    GaussianDenoisePreprocessor,
     MedianDenoisePreprocessor,
 )
 from src.preprocessing.geometry import DeskewPreprocessor
 
 __all__ = [
     "AdaptiveThresholdPreprocessor",
-    "BilateralDenoisePreprocessor",
     "ClaheContrastPreprocessor",
     "DeskewPreprocessor",
     "DocumentAugmentor",
+    "GaussianDenoisePreprocessor",
+    "HistogramEqualizationPreprocessor",
     "HomomorphicIlluminationPreprocessor",
     "LuminancePreprocessor",
     "MedianDenoisePreprocessor",
     "MorphologyCleanupPreprocessor",
     "OtsuThresholdPreprocessor",
+    "UnsharpMaskPreprocessor",
+    "compute_gaussian_kernel_size",
 ]

@@ -2,152 +2,196 @@
 
 - **Đề tài**: Nhận dạng chữ trong ảnh tài liệu (*Text Detection & OCR*)
 - **Thành viên**:
-  - **Nguyễn Thành Tiến** (`24110352`)
-  - **Nguyễn Đặng Cao Tường** (`24110375`)
-- **Dataset**: ICDAR 2015 Scene Text Dataset + ảnh tài liệu / hóa đơn / biển quảng cáo thực tế
-- **Huấn luyện**: Kaggle GPU (`configs/kaggle.yaml`) → tải weights `.pth` & biểu đồ về máy
-- **Demo**: `PyQt6` Desktop (Ảnh / Video / Camera + ảnh trung gian từng bước)
+  - **Nguyễn Thành Tiến** (`24110352`) — `165đ` thô (`1.1, 1.3, 2.2, 2.3, 2.4, 3.1, 3.3`) → đạt trần `40/40/40`, tổng `100đ`
+  - **Nguyễn Đặng Cao Tường** (`24110375`) — `165đ` thô (`1.2, 1.4, 1.5, 2.1, 2.5, 3.2, 3.4, 3.5`) → đạt trần `40/40/40`, tổng `100đ`
+- **Giáo trình bám sát**: `../digital-image-processing-agent-handbook.md` (14 mục chuẩn Gonzalez & Woods, phù hợp SV năm 3 mới học Xử lý ảnh số)
+- **Dataset**: ICDAR 2015 Scene Text Dataset + ảnh tài liệu / hóa đơn / biển hiệu tự chụp
+- **Huấn luyện**: Kaggle GPU (`configs/kaggle.yaml`) cho mạng **Deep CNN cơ bản (Mục 12.2)** → tải weights `.pth` & biểu đồ `loss/accuracy` về máy
+- **Đối chiếu nâng cao**: Bổ sung **OpenCV Pretrained EAST (`.pb`)** qua `cv2.dnn` chỉ để chạy so sánh benchmark & hỗ trợ Demo trên ảnh cảnh ngoài trời nền rối (không tự code/train EAST hay CRNN/CRAFT)
+- **Demo**: `PyQt6` Desktop (Ảnh / Video / Camera + dải ảnh trung gian từng bước DIP)
+
+---
+
+## Bảng Ánh Xạ 15 Tiêu Chí Phiếu Điểm → Người Phụ Trách
+
+| Mục | Nội dung chính | Người phụ trách | Phase liên quan |
+| :--- | :--- | :--- | :--- |
+| **1.1** | Đặt vấn đề, phân tích bài toán & kiến trúc hệ thống | **Tiến** (`24110352`) | Phase 1, Phase 2 |
+| **1.2** | Tiền xử lý & tăng cường ảnh cổ điển DIP (HSI-I, lọc không gian/tần số, Otsu, Morphology, Deskew) | **Tường** (`24110375`) | Phase 3A, Phase 4B |
+| **1.3** | Mô hình Detection & OCR (Classical Morphology + Deep CNN Mục 12.2 + Tesseract + OpenCV EAST `.pb` đối chiếu) | **Tiến** (`24110352`) | Phase 4A, Phase 4B |
+| **1.4** | Cải tiến lai DIP kết hợp mô hình (tối ưu tiền xử lý ảnh & ROI trước OCR, ablation từng bước DIP) | **Tường** (`24110375`) | Phase 3A, Phase 5A |
+| **1.5** | Ứng dụng Demo Desktop `PyQt6` (Ảnh / Video / Camera + ảnh trung gian + kết quả OCR) | **Tường** (`24110375`) | Phase 5B |
+| **2.1** | Tập dữ liệu thực tế ICDAR 2015 + ảnh tự chụp, thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tường** (`24110375`) | Phase 3B, Phase 4B |
+| **2.2** | Bộ chỉ số đánh giá định lượng (`IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`) | **Tiến** (`24110352`) | Phase 5A |
+| **2.3** | Phân tích trực quan ca đúng / ca sai & hạn chế của dữ liệu / thuật toán | **Tiến** (`24110352`) | Phase 5A |
+| **2.4** | So sánh định lượng các cấu hình (Baseline cổ điển vs DIP cổ điển vs DIP + Deep CNN vs OpenCV EAST `.pb`) | **Tiến** (`24110352`) | Phase 4A, Phase 5A |
+| **2.5** | Thí nghiệm độ bền vững (nhiễu muối tiêu, nhiễu Gauss, mờ chuyển động, thiếu sáng, nghiêng) & Ablation DIP | **Tường** (`24110375`) | Phase 3B, Phase 5A |
+| **3.1** | Cấu trúc báo cáo khoa học 8 chương (`>= 40` trang) & trình bày phần thuật toán / thực nghiệm | **Tiến** (`24110352`) | Phase 6 |
+| **3.2** | Khảo sát tổng quan, so sánh & đánh giá các giải pháp hiện có | **Tường** (`24110375`) | Phase 6 |
+| **3.3** | Hệ thống sơ đồ pipeline, bảng biểu, biểu đồ train & ảnh trung gian đánh số chuẩn từ `outputs/` | **Tiến** (`24110352`) | Phase 6 |
+| **3.4** | Chuẩn hóa trích dẫn tài liệu tham khảo theo chuẩn **IEEE** | **Tường** (`24110375`) | Phase 6 |
+| **3.5** | Định dạng, canh lề, mục lục tự động & kiểm duyệt chất lượng văn bản Word | **Tường** (`24110375`) | Phase 6 |
 
 ---
 
 ## Tổng Quan Luồng Chạy Theo Phase
 
 ```text
-Phase 1 (Chốt đề & Phân công) ──▶ Phase 2 (Core OOP/SOLID)
-                                         │
-                 ┌───────────────────────┴───────────────────────┐
-                 ▼                                               ▼
-       Phase 3A: Tiền xử lý DIP                        Phase 3B: Dataset ICDAR2015
-       (1.2, 1.4 - Tường)                              (2.1, Kaggle - Tường)
-                 └───────────────────────┬───────────────────────┘
-                                         ▼
-                        Phase 4A: Detection & OCR Models
-                        (Classical, EAST, CRNN, Tesseract - Tiến)
-                                         │
-                                         ▼
-                        Phase 4B: Train Kaggle GPU & Xuất Ảnh
-                        (Weights .pth, loss/acc charts, ảnh 1.2)
-                                         │
-                 ┌───────────────────────┴───────────────────────┐
-                 ▼                                               ▼
-       Phase 5A: Eval, So sánh & Ablation              Phase 5B: Demo PyQt6
-       (2.2, 2.3, 2.4 Tiến + 2.5 Tường)                (1.5 - Tường)
-                 └───────────────────────┬───────────────────────┘
-                                         ▼
-                        Phase 6: Báo cáo ≥ 40 trang & Video vấn đáp
-                        (3.1, 3.3 Tiến + 3.2, 3.4, 3.5 Tường)
+Phase 1: Chốt đề & Phân công (1.1 Tiến | Chung: Tiến & Tường)
+                           │
+                           ▼
+Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_utils/configs)
+                           │
+           ┌───────────────┴───────────────┐
+           ▼                               ▼
+ Phase 3A: Tiền xử lý DIP         Phase 3B: Dataset ICDAR2015
+ (1.2, 1.4 - Tường)               (2.1, 2.5 - Tường)
+           └───────────────┬───────────────┘
+                           ▼
+     Phase 4A: Detection & OCR theo giáo trình .md + EAST .pb
+     (Classical, Deep CNN Mục 12.2, Tesseract, EAST .pb - Tiến)
+                           │
+                           ▼
+     Phase 4B: Train Deep CNN Kaggle GPU & Xuất Ảnh Minh Họa
+     (Tiến: config_loader + train CNN | Tường: visualize_steps + ảnh tự chụp)
+                           │
+           ┌───────────────┴───────────────┐
+           ▼                               ▼
+ Phase 5A: Eval, Benchmark & Ablation   Phase 5B: Demo PyQt6
+ (Tiến: 2.2, 2.3, 2.4 | Tường: 1.4, 2.5)   (1.5 - Tường)
+           └───────────────┬───────────────┘
+                           ▼
+     Phase 6: Báo cáo >= 40 trang & Video vấn đáp
+     (Tiến: 3.1, 3.3 | Tường: 3.2, 3.4, 3.5)
 ```
 
 ---
 
-## Chi Tiết Từng Phase
+## Chi Tiết Từng Phase & Người Phụ Trách Từng File
 
 ### Phase 1 — Chốt Đề Tài, Phân Công & Công Nghệ `[ĐÃ XONG]`
-- **Phụ trách**: Tiến & Tường
+- **Phụ trách chính**: **Tiến** (`1.1` phân tích bài toán & kiến trúc) & **Tường** (chốt phân công, công nghệ Demo & dataset).
 - **Đầu ra**:
   - Chốt bảng phân chia Phiếu điểm (`165đ` Tiến / `165đ` Tường → đều đạt trần `40/40/40`, tổng `100đ`).
-  - Chốt pipeline: Tiền xử lý DIP + EAST/Classical Detection + CRNN/Tesseract OCR.
-  - Chốt Demo `PyQt6` và hướng train mô hình trên Kaggle GPU.
+  - Chốt kiến thức bám sát `digital-image-processing-agent-handbook.md` (HSI, lọc không gian/tần số, Hình thái học, Canny/Otsu, Deep CNN Mục 12.2) kết hợp Tesseract OCR và OpenCV Pretrained EAST (`.pb`) đối chiếu.
+  - Chốt Demo `PyQt6` và huấn luyện mạng Deep CNN trên Kaggle GPU.
 
 ---
 
-### Phase 2 — Bộ Khung Dự Án & Core OOP/SOLID `[ĐÃ XONG — commit e343ab7]`
-- **Phụ trách**: Cả nhóm dùng chung
-- **Files đã tạo**:
-  - `requirements.txt`, `configs/default.yaml`
-  - `src/core/models.py` (`BoundingBox`, `PipelineStageArtifact`, `RecognizedText`, `PipelineResult`, `EvaluationMetrics`)
-  - `src/core/interfaces.py` (`BasePreprocessor`, `BaseTextDetector`, `BaseTextRecognizer`, `BaseEvaluator`)
-  - `src/core/image_utils.py` (`to_float32`, `ensure_uint8`, `ensure_bgr`, `to_grayscale`, `bgr_to_rgb`, `crop_bounding_box`, `draw_ocr_overlay`)
-  - `src/pipeline/ocr_pipeline.py` (`TextDetectionOCRPipeline`)
-  - `tests/test_core.py` (**9/9 tests OK**)
+### Phase 2 — Bộ Khung Dự Án & Core OOP/SOLID `[ĐÃ XONG]`
+- **Phụ trách từng file**:
+  - **Tiến** (`1.1`, `1.3`):
+    - `src/core/models.py` (`BoundingBox`, `PipelineStageArtifact`, `RecognizedText`, `PipelineResult`, `EvaluationMetrics`)
+    - `src/core/interfaces.py` (`BasePreprocessor`, `BaseTextDetector`, `BaseTextRecognizer`, `BaseEvaluator`)
+    - `src/pipeline/ocr_pipeline.py` (`TextDetectionOCRPipeline`)
+    - `tests/test_core.py`
+  - **Tường** (`1.2`, `1.5`):
+    - `src/core/image_utils.py` (`to_float32`, `ensure_uint8`, `ensure_bgr`, `to_grayscale`, `bgr_to_rgb`, `bgr_to_hsi`, `hsi_to_bgr`, `crop_bounding_box`, `draw_ocr_overlay`)
+    - `configs/default.yaml`, `requirements.txt`
 
 ---
 
-### Phase 3A — Tiền Xử Lý & Tăng Cường Ảnh Cổ Điển `[ĐÃ XONG — commit ac285c5]`
+### Phase 3A — Tiền Xử Lý & Tăng Cường Ảnh Cổ Điển Bám Giáo Trình `.md` `[ĐÃ XONG — ĐỒNG BỘ HANDBOOK]`
 - **Phụ trách chính**: **Tường** (`1.2`, `1.4`)
-- **Kiến thức bám slide `MATERIAL/`**: Lọc không gian, xử lý kênh sáng `L` không lệch màu, DFT `2M × 2N`, Otsu, Morphology, chỉnh nghiêng.
-- **Files đã tạo**:
-  - `src/preprocessing/base.py` (`LuminancePreprocessor`)
-  - `src/preprocessing/denoise.py` (`MedianDenoisePreprocessor`, `BilateralDenoisePreprocessor`)
-  - `src/preprocessing/contrast.py` (`ClaheContrastPreprocessor`, `HomomorphicIlluminationPreprocessor`)
+- **Kiến thức bám sát `digital-image-processing-agent-handbook.md`**:
+  - Mục 6.1–6.2 & Mục 13: Xử lý ảnh màu trên **kênh `I` của không gian màu `HSI`**, giữ nguyên `H` và `S` để không lệch tông màu.
+  - Mục 3.2 & 3.4: Lọc trung vị (nhiễu muối tiêu), lọc Gaussian (`kernel >= ceil(6*sigma)` lẻ, `BORDER_REFLECT`), cân bằng lược đồ toàn cục (HE), CLAHE (Mục 13), Unsharp Masking / Highboost.
+  - Mục 4.2 & 4.4: Lọc đồng cấu (Homomorphic Filtering) đệm `2M × 2N` xử lý chiếu sáng không đều.
+  - Mục 9.1, 9.3 & 10.2: Phân ngưỡng Otsu, phân ngưỡng cục bộ, Hình thái học (`open`, `close`, `tophat`, `blackhat`), chỉnh nghiêng (`Deskew`).
+- **Files do Tường phụ trách**:
+  - `src/preprocessing/base.py` (`LuminancePreprocessor` dùng không gian `HSI`)
+  - `src/preprocessing/denoise.py` (`MedianDenoisePreprocessor`, `GaussianDenoisePreprocessor`)
+  - `src/preprocessing/contrast.py` (`HistogramEqualizationPreprocessor`, `ClaheContrastPreprocessor`, `HomomorphicIlluminationPreprocessor`, `UnsharpMaskPreprocessor`)
   - `src/preprocessing/binarization.py` (`OtsuThresholdPreprocessor`, `AdaptiveThresholdPreprocessor`, `MorphologyCleanupPreprocessor`)
   - `src/preprocessing/geometry.py` (`DeskewPreprocessor`)
-  - `tests/test_preprocessing.py` (**9/9 tests OK**)
+  - `tests/test_preprocessing.py`
 
 ---
 
-### Phase 3B — Dataset ICDAR 2015, Augmentation & Kaggle Config `[ĐÃ XONG — commit 68c33f4]`
+### Phase 3B — Dataset ICDAR 2015, Augmentation & Kaggle Config `[ĐÃ XONG]`
 - **Phụ trách chính**: **Tường** (`2.1`, chuẩn bị `2.5`)
-- **Files đã tạo**:
+- **Files do Tường phụ trách**:
   - `src/evaluation/dataset.py` (`ICDAR2015DatasetLoader`: đọc quad + nhãn, tự nhận cấu trúc Kaggle & local, split `train/val/test`, xuất `dataset_summary.json` & `dataset_splits.csv`)
-  - `src/preprocessing/augmentation.py` (`DocumentAugmentor`: `resize_with_pad`, `normalize_zero_one`, `adjust_brightness_contrast`, `rotate`, `add_salt_pepper_noise`, `add_motion_blur`)
+  - `src/preprocessing/augmentation.py` (`DocumentAugmentor`: `resize_with_pad`, `normalize_zero_one`, `adjust_brightness_contrast`, `rotate`, `add_salt_pepper_noise`, `add_gaussian_noise`, `add_motion_blur` — đúng Mục 5.2 & 5.4)
   - `configs/kaggle.yaml`
-  - `tests/test_dataset.py` (**5/5 tests OK**)
+  - `tests/test_dataset.py`
 
 ---
 
 ### Phase 4A — Xây Dựng Mô Hình Detection & Recognition `[TIẾP THEO]`
-- **Phụ trách chính**: **Tiến** (`1.3`, `2.4`)
-- **Mục tiêu**: Code đơn giản đúng mức SV năm 3, kế thừa chuẩn `BaseTextDetector` & `BaseTextRecognizer`.
-- **Files cần tạo**:
-  - `src/detection/classical.py`: `ClassicalMorphologyTextDetector` (Sobel/Canny → Otsu → `MORPH_CLOSE` ngang → `findContours` → lọc box cho Baseline `2.4`)
-  - `src/detection/east.py`: `EASTNet` + `EASTLoss` + `EASTTextDetector` (hỗ trợ cả `.pth` train từ Kaggle lẫn `.pb` qua `cv2.dnn.readNet` + `NMSBoxes`)
-  - `src/recognition/crnn.py`: `CTCLabelCodec` + `CRNNNet` (CNN + BiLSTM + `CTCLoss`) + `CRNNTextRecognizer`
-  - `src/recognition/tesseract_ocr.py`: `TesseractTextRecognizer` (bọc `pytesseract`)
-  - `tests/test_models.py`: Test detector cổ điển trên ảnh chữ giả lập, test forward/loss/decode EAST & CRNN
-- **Điều kiện xong Phase 4A**: Toàn bộ unit test cũ + `test_models.py` đều pass, commit `feat(models): add classical, EAST, CRNN, and Tesseract modules`.
+- **Phụ trách chính**: **Tiến** (`1.3`, `2.4`) *(Tường song song thu thập bộ ảnh tài liệu/hóa đơn/biển hiệu thực tế tự chụp)*
+- **Mục tiêu**: Bám sát 100% kiến thức SV năm 3 trong `digital-image-processing-agent-handbook.md` (Mục 3.4, 9, 10, 11.2, 12.1, 12.2) + 1 detector pretrained OpenCV EAST (`.pb`) đối chiếu; kế thừa chuẩn `BaseTextDetector` & `BaseTextRecognizer`.
+- **Files do Tiến phụ trách**:
+  - `src/detection/classical.py`: `ClassicalMorphologyTextDetector` (Mục 3.4, 9, 10: Sobel/Canny → Otsu → `MORPH_CLOSE` ngang → `findContours` / Connected Components → lọc box theo tỉ lệ hình học — dùng cho **Baseline `2.4`**)
+  - `src/detection/text_region_cnn.py`: `TextRegionCNN` + `HybridCNNTextDetector` (Mục 12.2: mạng Deep CNN cơ bản gồm `Conv2D + ReLU + MaxPool2D` → `Flatten` → `Linear + Softmax`, `CrossEntropyLoss` + `Adam`; nhận vùng ứng viên cổ điển và phân loại `Text` vs `Non-Text` để loại bỏ false positives)
+  - `src/detection/east_pretrained.py`: `OpenCVEastTextDetector` (chỉ nạp model pretrained `frozen_east_text_detection.pb` có sẵn qua `cv2.dnn.readNet` + `NMSBoxes` để chạy **so sánh benchmark** và hỗ trợ **Demo** trên ảnh cảnh ngoài trời phức tạp — không tự code/train kiến trúc EAST)
+  - `src/recognition/tesseract_ocr.py`: `TesseractTextRecognizer` (bọc `pytesseract` đọc văn bản từ ROI đã tiền xử lý DIP)
+  - `src/recognition/character_cnn.py` *(mở rộng bám Mục 11.2 & 12.2)*: `CharacterCNNNet` + `CharacterCNNRecognizer` (tách ký tự bằng Connected Components Mục 9.2 rồi phân loại ký tự bằng Deep CNN cơ bản Mục 12.2)
+  - `tests/test_models.py`: Test detector cổ điển trên ảnh chữ giả lập, test forward/predict của `TextRegionCNN`, `HybridCNNTextDetector`, `CharacterCNNRecognizer`, và mock test cho `OpenCVEastTextDetector` & `TesseractTextRecognizer`
+- **Điều kiện xong Phase 4A**: Toàn bộ unit test cũ + `test_models.py` pass, commit `feat(models): add classical, Deep CNN, Tesseract, and pretrained EAST modules`.
 
 ---
 
-### Phase 4B — Pipeline Train Kaggle GPU & Sinh Ảnh Minh Họa
-- **Phụ trách song song**:
-  - **Tiến**: Train mô hình EAST & CRNN trên Kaggle GPU (`1.3`, yêu cầu biểu đồ PDF mục 2)
-  - **Tường**: Script xuất ảnh minh họa tiền xử lý & thống kê dataset (`1.2`, `2.1`, `3.3`)
-- **Files cần tạo**:
-  - `src/pipeline/config_loader.py`: Load và merge `configs/default.yaml` + `configs/kaggle.yaml`
-  - `src/pipeline/train_east.py` & `src/pipeline/train_crnn.py`: Train trên Kaggle, lưu `best_east.pth` / `best_crnn.pth`, `history.csv`, vẽ biểu đồ `loss` & `accuracy/IoU`
-  - `src/evaluation/visualize_steps.py`: Xuất lưới ảnh trước/sau tiền xử lý và biểu đồ phân bố dataset vào `outputs/`
-- **Điều kiện xong Phase 4B**: Chạy train xong trên Kaggle, tải `.pth` + `history.csv` + ảnh biểu đồ về `outputs/`.
+### Phase 4B — Pipeline Train Deep CNN Trên Kaggle GPU & Sinh Ảnh Minh Họa
+- **Phụ trách song song theo file**:
+  - **Tiến** (`1.3`, yêu cầu biểu đồ train của PDF mục 2):
+    - `src/pipeline/config_loader.py`: Load và merge `configs/default.yaml` + `configs/kaggle.yaml`
+    - `src/pipeline/train_text_cnn.py`: Trích patch `Text` / `Non-Text` từ ICDAR 2015, train `TextRegionCNN` (Mục 12.2) trên Kaggle GPU bằng `CrossEntropyLoss` + `Adam`, lưu `best_text_cnn.pth`, `history.csv`, vẽ biểu đồ `Train/Val Loss` & `Accuracy`
+  - **Tường** (`1.2`, `2.1`, chuẩn bị hình cho `3.3`):
+    - `src/evaluation/visualize_steps.py`: Xuất lưới ảnh trước/sau từng bước tiền xử lý DIP (HSI-I, Median/Gaussian, HE vs CLAHE, Homomorphic, Unsharp, Otsu, Morphology, Deskew) và biểu đồ thống kê phân bố dataset vào `outputs/`
+    - Thu thập & chuẩn hóa ~20–30 ảnh tài liệu / hóa đơn / biển hiệu tự chụp để kiểm thử thực tế
+- **Điều kiện xong Phase 4B**: Train xong `TextRegionCNN` trên Kaggle, tải `best_text_cnn.pth` + `history.csv` + ảnh biểu đồ và ảnh minh họa tiền xử lý về `outputs/`.
 
 ---
 
-### Phase 5A — Bộ Đánh Giá, So Sánh Baseline & Ablation
-- **Phụ trách song song**:
-  - **Tiến** (`2.2`, `2.3`, `2.4`): Code `metrics.py` và chạy so sánh 3 cấu hình + phân tích ca đúng/sai
-  - **Tường** (`1.4`, `2.5`): Chạy đánh giá độ bền vững (nhiễu, mờ, ánh sáng, nghiêng) & thí nghiệm ablation bỏ từng bước DIP
-- **Files cần tạo**:
-  - `src/evaluation/metrics.py` (`OCREvaluator`: `IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`)
-  - `src/evaluation/benchmark.py`: Chạy batch trên tập test, xuất bảng CSV so sánh Baseline vs EAST gốc vs Pipeline cải tiến DIP + ảnh ca đúng/sai vào `outputs/`
-  - `tests/test_evaluation.py`
+### Phase 5A — Bộ Đánh Giá, So Sánh 4 Cấu Hình & Ablation
+- **Phụ trách song song theo file (tách file rõ để không xung đột git)**:
+  - **Tiến** (`2.2`, `2.3`, `2.4`):
+    - `src/evaluation/metrics.py` (`OCREvaluator` kế thừa `BaseEvaluator`: `IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`)
+    - `src/evaluation/benchmark.py`: Chạy batch trên tập test, xuất bảng CSV so sánh **4 cấu hình** + lưu ảnh trực quan ca đúng / ca sai vào `outputs/`:
+      1. **Baseline cổ điển thuần**: `ClassicalMorphologyTextDetector` → `Tesseract` (không tiền xử lý nâng cao)
+      2. **Cổ điển + Tiền xử lý DIP**: `DIP (HSI-I, Denoise, Contrast, Deskew)` → `ClassicalMorphologyTextDetector` → `Tesseract`
+      3. **Lai DIP + Deep CNN (Mục 12.2)**: `DIP` → `HybridCNNTextDetector` (`TextRegionCNN`) → Tiền xử lý ROI → `Tesseract`
+      4. **Đối chiếu Pretrained Deep Detector**: `DIP` → `OpenCVEastTextDetector (.pb)` → Tiền xử lý ROI → `Tesseract`
+    - `tests/test_evaluation.py` (test `OCREvaluator` & `benchmark`)
+  - **Tường** (`1.4`, `2.5`):
+    - `src/evaluation/ablation.py`: Chạy thí nghiệm **Ablation** (bật/tắt từng bước tiền xử lý DIP để đo đóng góp của từng bước) và **Độ bền vững (Robustness)** trên ảnh bị thêm nhiễu muối tiêu, nhiễu Gauss, mờ chuyển động, thiếu sáng và xoay nghiêng
+    - Bổ sung unit test cho `ablation.py` trong `tests/test_evaluation.py`
 
 ---
 
-### Phase 5B — Ứng Dụng Demo Desktop `PyQt6` *(Có thể làm song song với Phase 5A)*
+### Phase 5B — Ứng Dụng Demo Desktop `PyQt6` *(Làm song song với Phase 5A)*
 - **Phụ trách chính**: **Tường** (`1.5`)
-- **Files cần tạo**:
+- **Files do Tường phụ trách**:
   - `src/app/worker.py`: `PipelineWorker(QThread)` chạy `TextDetectionOCRPipeline` tách luồng để video/camera không giật
-  - `src/app/qt_app.py`: `MainWindow` tối giản gồm chọn nguồn (**Ảnh / Video / Camera**), chọn chế độ (**Baseline / Deep gốc / Cải tiến DIP**), khung video kết quả + FPS, dải ảnh trung gian từng bước, bảng text OCR
-- **Điều kiện xong Phase 5B**: Mở app `PyQt6`, nạp ảnh/video/camera chạy mượt, hiển thị đủ ảnh trung gian và kết quả OCR.
+  - `src/app/qt_app.py`: `MainWindow` gồm chọn nguồn (**Ảnh / Video / Camera**), chọn cấu hình (**Baseline cổ điển / DIP + Cổ điển / DIP + Deep CNN / DIP + OpenCV EAST `.pb`**), khung ảnh/video kết quả + FPS, dải ảnh trung gian từng bước tiền xử lý DIP, bảng kết quả text OCR + độ tin cậy
+- **Điều kiện xong Phase 5B**: Mở app `PyQt6`, nạp ảnh/video/camera chạy mượt, hiển thị đủ ảnh trung gian từng bước DIP và kết quả OCR.
 
 ---
 
-### Phase 6 — Báo Cáo Khoa Học (≥ 40 Trang) & Video Vấn Đáp
-- **Phụ trách**:
-  - **Tiến** (`3.1`, `3.3`): Hoàn thiện cấu trúc 8 chương báo cáo Word + chèn/đánh số toàn bộ sơ đồ, bảng biểu, ảnh từ `outputs/`
-  - **Tường** (`3.2`, `3.4`, `3.5`): Viết phần khảo sát/đánh giá giải pháp, chuẩn hóa trích dẫn **IEEE**, kiểm tra định dạng & canh lề Word
-- **Hoàn tất nộp bài**:
-  - Quay video vấn đáp riêng cho từng nội dung (`1.1`–`3.5`) và điền link + Đề tài + Nhóm vào `PHIẾU ĐIỂM ĐỒ ÁN CUỐI KỲ`.
+### Phase 6 — Báo Cáo Khoa Học (`>= 40` Trang) & Video Vấn Đáp
+- **Phụ trách từng phần**:
+  - **Tiến** (`3.1`, `3.3`): Hoàn thiện cấu trúc 8 chương báo cáo Word + viết chi tiết thuật toán/thực nghiệm của Tiến + chèn, đánh số toàn bộ sơ đồ pipeline, biểu đồ loss/acc, bảng so sánh và ảnh trung gian từ `outputs/`.
+  - **Tường** (`3.2`, `3.4`, `3.5`): Viết phần khảo sát/đánh giá các giải pháp + phần tiền xử lý/dataset/ablation/demo của Tường + chuẩn hóa trích dẫn **IEEE** + định dạng, canh lề, mục lục Word.
+- **Hoàn tất nộp bài (Tiến & Tường)**:
+  - Mỗi thành viên quay video vấn đáp riêng cho đúng các mục được phân công (`Tiến`: `1.1, 1.3, 2.2, 2.3, 2.4, 3.1, 3.3`; `Tường`: `1.2, 1.4, 1.5, 2.1, 2.5, 3.2, 3.4, 3.5`).
+  - Điền link video, tên đề tài, thông tin nhóm vào `PHIẾU ĐIỂM ĐỒ ÁN CUỐI KỲ`.
 
 ---
 
-## Phân Công Nhanh Theo Người & Nhánh Git Gợi Ý
+## Bảng Phân Công Nhanh Theo Giai Đoạn & Nhánh Git Gợi Ý
 
 | Giai đoạn | Tiến (`24110352`) | Tường (`24110375`) |
 | :--- | :--- | :--- |
-| **Phase 4A** | Code Baseline, EAST, CRNN, Tesseract (`feat/models`) | Chuẩn bị ảnh tài liệu/hóa đơn thực tế bổ sung cho tập test |
-| **Phase 4B** | Chạy train EAST & CRNN trên Kaggle GPU (`feat/kaggle-train`) | Code `visualize_steps.py` xuất ảnh `1.2` & `2.1` (`feat/visuals`) |
-| **Phase 5A & 5B** | Code `metrics.py` + `benchmark.py` (`feat/evaluation`) | Code Demo `PyQt6` + chạy thí nghiệm `2.5` (`feat/pyqt-demo`) |
-| **Phase 6** | Ghép báo cáo 8 chương + hình bảng (`3.1`, `3.3`) | Khảo sát, IEEE, định dạng Word (`3.2`, `3.4`, `3.5`) |
+| **Phase 1** *(Xong)* | Phân tích bài toán & kiến trúc (`1.1`) | Chốt dataset, tiền xử lý, Demo `PyQt6` |
+| **Phase 2** *(Xong)* | `src/core/{models,interfaces}.py`, `src/pipeline/ocr_pipeline.py`, `tests/test_core.py` | `src/core/image_utils.py`, `configs/default.yaml`, `requirements.txt` |
+| **Phase 3A** *(Xong)* | Review & tích hợp vào pipeline | Toàn bộ `src/preprocessing/` chuẩn giáo trình `.md` (`1.2`, `1.4`) |
+| **Phase 3B** *(Xong)* | Review format dữ liệu đầu vào model | `src/evaluation/dataset.py`, `augmentation.py`, `configs/kaggle.yaml` (`2.1`) |
+| **Phase 4A** *(Tiếp theo)* | Code `classical.py`, `text_region_cnn.py`, `east_pretrained.py`, `tesseract_ocr.py`, `character_cnn.py` (`feat/models`) | Thu thập ảnh tài liệu/hóa đơn/biển hiệu thực tế tự chụp |
+| **Phase 4B** | Code `config_loader.py` + `train_text_cnn.py`, chạy train Kaggle GPU (`feat/kaggle-train`) | Code `visualize_steps.py` xuất ảnh `1.2` & `2.1` (`feat/visuals`) |
+| **Phase 5A** | Code `metrics.py` + `benchmark.py` so sánh 4 cấu hình & ca đúng/sai (`feat/evaluation`) | Code `ablation.py` đánh giá độ bền vững & ablation DIP (`feat/ablation`) |
+| **Phase 5B** | Hỗ trợ nối 4 cấu hình model vào UI | Code Demo `PyQt6` (`worker.py`, `qt_app.py`) (`feat/pyqt-demo`) |
+| **Phase 6** | Ghép báo cáo 8 chương + hình bảng (`3.1`, `3.3`) | Khảo sát, trích dẫn IEEE, định dạng Word (`3.2`, `3.4`, `3.5`) |
 
 ## Lệnh Chạy Kiểm Thử Chung
 

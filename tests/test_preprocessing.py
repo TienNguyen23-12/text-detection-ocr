@@ -9,10 +9,12 @@ from src.preprocessing.binarization import (
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
+    HistogramEqualizationPreprocessor,
     HomomorphicIlluminationPreprocessor,
+    UnsharpMaskPreprocessor,
 )
 from src.preprocessing.denoise import (
-    BilateralDenoisePreprocessor,
+    GaussianDenoisePreprocessor,
     MedianDenoisePreprocessor,
 )
 from src.preprocessing.geometry import DeskewPreprocessor
@@ -33,25 +35,36 @@ class DenoiseTests(unittest.TestCase):
         self.assertEqual(int(output[5, 5]), 120)
         self.assertEqual(int(output[15, 20]), 120)
 
-    def test_bilateral_denoise_preserves_color_shape_and_dtype(self) -> None:
+    def test_gaussian_denoise_follows_six_sigma_rule_and_preserves_color_shape(self) -> None:
         bgr = np.full((24, 24, 3), 100, dtype=np.uint8)
         bgr[:, 12:, 2] = 200
-        denoiser = BilateralDenoisePreprocessor(diameter=5, sigma_color=40.0, sigma_space=40.0)
+        denoiser = GaussianDenoisePreprocessor(sigma=1.0)
         output = denoiser.process(bgr)
 
+        self.assertEqual(denoiser.kernel_size, 7)
         self.assertEqual(output.shape, bgr.shape)
         self.assertEqual(output.dtype, np.uint8)
 
-    def test_denoise_rejects_invalid_kernel(self) -> None:
+    def test_denoise_rejects_invalid_parameters(self) -> None:
         with self.assertRaises(ValueError):
             MedianDenoisePreprocessor(kernel_size=4)
+        with self.assertRaises(ValueError):
+            GaussianDenoisePreprocessor(sigma=0.0)
+        with self.assertRaises(ValueError):
+            GaussianDenoisePreprocessor(sigma=1.0, kernel_size=4)
 
 
 class ContrastTests(unittest.TestCase):
-    def test_clahe_expands_low_contrast_dynamic_range(self) -> None:
+    def test_histogram_equalization_and_clahe_expand_low_contrast_dynamic_range(self) -> None:
         low_contrast = np.zeros((40, 40, 3), dtype=np.uint8)
         low_contrast[:, :] = (90, 90, 90)
         low_contrast[10:30, 10:30] = (105, 105, 105)
+
+        he = HistogramEqualizationPreprocessor()
+        he_output = he.process(low_contrast)
+        self.assertEqual(he_output.shape, low_contrast.shape)
+        self.assertEqual(he_output.dtype, np.uint8)
+        self.assertGreater(int(he_output.max() - he_output.min()), int(low_contrast.max() - low_contrast.min()))
 
         clahe = ClaheContrastPreprocessor(clip_limit=3.0, tile_grid_size=(4, 4))
         output = clahe.process(low_contrast)
@@ -76,6 +89,22 @@ class ContrastTests(unittest.TestCase):
         flat = np.full((16, 16), 128, dtype=np.uint8)
         flat_out = homomorphic.process(flat)
         np.testing.assert_array_equal(flat_out, flat)
+
+    def test_unsharp_mask_and_highboost_increase_edge_contrast(self) -> None:
+        edge = np.full((32, 32), 80, dtype=np.uint8)
+        edge[:, 16:] = 180
+        soft_edge = cv2.GaussianBlur(edge, (5, 5), 1.2, borderType=cv2.BORDER_REFLECT)
+
+        unsharp = UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.0)
+        highboost = UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.8)
+        sharpened = unsharp.process(soft_edge)
+        boosted = highboost.process(soft_edge)
+
+        self.assertEqual(unsharp.name, "unsharp_mask")
+        self.assertEqual(highboost.name, "highboost")
+        self.assertEqual(sharpened.dtype, np.uint8)
+        self.assertGreaterEqual(int(sharpened.max() - sharpened.min()), int(soft_edge.max() - soft_edge.min()))
+        self.assertGreaterEqual(int(boosted.max() - boosted.min()), int(sharpened.max() - sharpened.min()))
 
 
 class BinarizationAndMorphologyTests(unittest.TestCase):
