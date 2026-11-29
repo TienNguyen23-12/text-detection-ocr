@@ -36,7 +36,7 @@ class TextDetectionOCRPipeline:
         boxes = self._detector.detect(preprocessed)
         recognitions = self._recognize_boxes(preprocessed, boxes, artifacts)
 
-        overlay = draw_ocr_overlay(image, recognitions)
+        overlay = draw_ocr_overlay(preprocessed, recognitions)
         artifacts.append(
             PipelineStageArtifact(
                 stage_name=f"detection:{self._detector.name}",

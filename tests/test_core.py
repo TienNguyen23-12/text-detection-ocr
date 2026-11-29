@@ -204,6 +204,7 @@ class CoreContractsAndPipelineTests(unittest.TestCase):
         self.assertEqual(result.artifacts[2].stage_name, "detection:stub_detector")
         self.assertEqual(len(result.detections), 1)
         self.assertEqual(result.detections[0].text, "VAL_100")
+        self.assertEqual(int(result.artifacts[2].image[0, 0, 0]), 155)
         self.assertGreaterEqual(result.elapsed_ms, 0.0)
 
     def test_pipeline_returns_empty_detections_when_none_found(self) -> None:
@@ -231,6 +232,8 @@ class CoreContractsAndPipelineTests(unittest.TestCase):
         metrics = evaluator.evaluate([], [], [])
         self.assertAlmostEqual(metrics.f1_score, 0.774)
         self.assertAlmostEqual(metrics.fps, 12.5)
+        self.assertAlmostEqual(metrics.mean_average_precision, 0.0)
+        self.assertAlmostEqual(metrics.word_error_rate, 0.0)
 
 
 if __name__ == "__main__":
