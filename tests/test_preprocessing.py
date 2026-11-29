@@ -1,4 +1,5 @@
 import unittest
+
 import cv2
 import numpy as np
 
@@ -74,7 +75,7 @@ class ContrastTests(unittest.TestCase):
         self.assertGreater(int(output.max() - output.min()), int(low_contrast.max() - low_contrast.min()))
 
     def test_homomorphic_handles_uneven_illumination_and_flat_image(self) -> None:
-        y_coords, x_coords = np.mgrid[0:32, 0:32]
+        _y_coords, x_coords = np.mgrid[0:32, 0:32]
         illumination = 0.2 + 0.8 * (x_coords / 31.0)
         reflectance = np.full((32, 32), 200.0)
         reflectance[10:22, 8:24] = 60.0

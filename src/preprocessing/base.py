@@ -1,5 +1,6 @@
-from abc import abstractmethod
 import math
+from abc import abstractmethod
+
 import numpy as np
 
 from src.core.image_utils import (
@@ -17,7 +18,7 @@ from src.core.interfaces import BasePreprocessor
 def compute_gaussian_kernel_size(sigma: float) -> int:
     if sigma <= 0.0:
         raise ValueError(f"sigma must be > 0, got {sigma}")
-    size = max(3, int(math.ceil(6.0 * sigma)))
+    size = max(3, math.ceil(6.0 * sigma))
     return size if size % 2 == 1 else size + 1
 
 

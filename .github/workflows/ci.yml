@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+    branches:
+      - main
+      - dev
+
+permissions:
+  contents: read
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install lightweight CI dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy opencv-python-headless Pillow PyYAML ruff
+
+      - name: Check Python syntax
+        run: python -m compileall -q src tests
+
+      - name: Run Ruff lint
+        run: ruff check src tests
+
+      - name: Check zero-comment and docstring rule
+        run: |
+          python - <<'EOF'
+          import ast
+          import pathlib
+          import sys
+          import tokenize
+
+          issues = []
+          for root in ("src", "tests"):
+              for path in sorted(pathlib.Path(root).rglob("*.py")):
+                  with path.open(encoding="utf-8") as handle:
+                      for token in tokenize.generate_tokens(handle.readline):
+                          if token.type == tokenize.COMMENT:
+                              issues.append(f"COMMENT {path}:{token.start[0]}")
+                  tree = ast.parse(path.read_text(encoding="utf-8"))
+                  for node in ast.walk(tree):
+                      if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                          if ast.get_docstring(node) is not None:
+                              issues.append(f"DOCSTRING {path}:{getattr(node, 'lineno', 1)}")
+
+          if issues:
+              print("\n".join(issues))
+              sys.exit(1)
+          print("Zero-comment check passed.")
+          EOF
+
+      - name: Validate YAML files
+        run: |
+          python - <<'EOF'
+          import pathlib
+          import yaml
+
+          for pattern in ("configs/*.yaml", ".github/workflows/*.yml"):
+              for path in sorted(pathlib.Path(".").glob(pattern)):
+                  yaml.safe_load(path.read_text(encoding="utf-8"))
+                  print(f"OK: {path}")
+          EOF
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v

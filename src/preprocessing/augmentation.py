@@ -18,8 +18,8 @@ class DocumentAugmentor:
 
         src_height, src_width = image.shape[:2]
         scale = min(target_width / src_width, target_height / src_height)
-        resized_width = max(1, int(round(src_width * scale)))
-        resized_height = max(1, int(round(src_height * scale)))
+        resized_width = max(1, round(src_width * scale))
+        resized_height = max(1, round(src_height * scale))
 
         interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
         uint8_image = ensure_uint8(image)
