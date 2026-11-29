@@ -1,7 +1,7 @@
 import cv2
 import numpy as np
 
-from src.preprocessing.base import LuminancePreprocessor
+from src.preprocessing.base import LuminancePreprocessor, compute_gaussian_kernel_size
 
 
 class MedianDenoisePreprocessor(LuminancePreprocessor):
@@ -18,28 +18,29 @@ class MedianDenoisePreprocessor(LuminancePreprocessor):
         return cv2.medianBlur(channel, self._kernel_size)
 
 
-class BilateralDenoisePreprocessor(LuminancePreprocessor):
-    def __init__(
-        self,
-        diameter: int = 5,
-        sigma_color: float = 50.0,
-        sigma_space: float = 50.0,
-    ) -> None:
-        if diameter <= 0 or sigma_color <= 0.0 or sigma_space <= 0.0:
-            raise ValueError("Bilateral filter parameters must be strictly positive")
-        self._diameter = diameter
-        self._sigma_color = sigma_color
-        self._sigma_space = sigma_space
+class GaussianDenoisePreprocessor(LuminancePreprocessor):
+    def __init__(self, sigma: float = 1.0, kernel_size: int | None = None) -> None:
+        if sigma <= 0.0:
+            raise ValueError(f"Gaussian sigma must be > 0, got {sigma}")
+        resolved_kernel = compute_gaussian_kernel_size(sigma) if kernel_size is None else kernel_size
+        if resolved_kernel < 3 or resolved_kernel % 2 == 0:
+            raise ValueError(f"Gaussian kernel_size must be an odd integer >= 3, got {resolved_kernel}")
+        self._sigma = sigma
+        self._kernel_size = resolved_kernel
 
     @property
     def name(self) -> str:
-        return "bilateral"
+        return f"gaussian_{self._kernel_size}"
+
+    @property
+    def kernel_size(self) -> int:
+        return self._kernel_size
 
     def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
-        return cv2.bilateralFilter(
+        return cv2.GaussianBlur(
             channel,
-            d=self._diameter,
-            sigmaColor=self._sigma_color,
-            sigmaSpace=self._sigma_space,
+            (self._kernel_size, self._kernel_size),
+            sigmaX=self._sigma,
+            sigmaY=self._sigma,
             borderType=cv2.BORDER_REFLECT,
         )

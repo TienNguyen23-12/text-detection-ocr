@@ -2,11 +2,13 @@ import unittest
 import numpy as np
 
 from src.core.image_utils import (
+    bgr_to_hsi,
     bgr_to_rgb,
     crop_bounding_box,
     draw_ocr_overlay,
     ensure_bgr,
     ensure_uint8,
+    hsi_to_bgr,
     to_float32,
     to_grayscale,
 )
@@ -127,6 +129,22 @@ class ImageUtilsTests(unittest.TestCase):
         self.assertEqual(ensure_bgr(bgra).shape, (16, 24, 3))
         self.assertEqual(to_grayscale(bgra).shape, (16, 24))
         self.assertEqual(bgr_to_rgb(bgra).shape, (16, 24, 3))
+
+    def test_bgr_hsi_round_trip_preserves_colors_and_extremes(self) -> None:
+        sample = np.array(
+            [
+                [[0, 0, 0], [255, 255, 255], [128, 128, 128]],
+                [[0, 0, 255], [0, 255, 0], [255, 0, 0]],
+                [[40, 120, 210], [190, 80, 30], [70, 200, 150]],
+            ],
+            dtype=np.uint8,
+        )
+        hue, saturation, intensity = bgr_to_hsi(sample)
+        reconstructed = hsi_to_bgr(hue, saturation, intensity)
+
+        self.assertEqual(reconstructed.shape, sample.shape)
+        self.assertEqual(reconstructed.dtype, np.uint8)
+        self.assertLessEqual(int(np.max(np.abs(reconstructed.astype(np.int16) - sample.astype(np.int16)))), 1)
 
     def test_crop_bounding_box_clamps_and_handles_out_of_bounds(self) -> None:
         image = np.arange(100 * 80 * 3, dtype=np.uint8).reshape((100, 80, 3))
