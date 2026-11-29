@@ -1,9 +1,11 @@
-from collections import Counter
 import csv
-from dataclasses import asdict, dataclass, replace
 import json
-from pathlib import Path
 import random
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import ClassVar
+
 from PIL import Image
 
 from src.core.models import BoundingBox
@@ -42,7 +44,7 @@ class DatasetSummary:
 
 
 class ICDAR2015DatasetLoader:
-    _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
+    _IMAGE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset({".jpg", ".jpeg", ".png", ".bmp"})
     _LAYOUT_CANDIDATES = (
         ("ch4_training_images", "ch4_training_localization_transcription_gt"),
         ("ch4_test_images", "Challenge4_Test_Task1_GT"),
@@ -158,8 +160,8 @@ class ICDAR2015DatasetLoader:
         rng.shuffle(ordered)
 
         total = len(ordered)
-        train_end = min(total, int(round(total * train_ratio)))
-        val_end = min(total, train_end + int(round(total * val_ratio)))
+        train_end = min(total, round(total * train_ratio))
+        val_end = min(total, train_end + round(total * val_ratio))
 
         assigned: list[DatasetSample] = []
         for idx, sample in enumerate(ordered):

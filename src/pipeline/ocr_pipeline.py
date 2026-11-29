@@ -1,4 +1,5 @@
 from time import perf_counter
+
 import numpy as np
 
 from src.core.image_utils import crop_bounding_box, draw_ocr_overlay, validate_image

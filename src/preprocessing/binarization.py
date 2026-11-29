@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import cv2
 import numpy as np
 
@@ -62,7 +64,7 @@ class AdaptiveThresholdPreprocessor(BasePreprocessor):
 
 
 class MorphologyCleanupPreprocessor(BasePreprocessor):
-    _OPERATIONS = {
+    _OPERATIONS: ClassVar[dict[str, int]] = {
         "open": cv2.MORPH_OPEN,
         "close": cv2.MORPH_CLOSE,
         "tophat": cv2.MORPH_TOPHAT,
