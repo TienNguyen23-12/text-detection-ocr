@@ -13,7 +13,9 @@ class WienerDeblurPreprocessor(LuminancePreprocessor):
         noise_ratio_k: float = 0.01,
     ) -> None:
         if kernel_size < 3 or kernel_size % 2 == 0:
-            raise ValueError(f"Wiener kernel_size must be an odd integer >= 3, got {kernel_size}")
+            raise ValueError(
+                f"Wiener kernel_size must be an odd integer >= 3, got {kernel_size}"
+            )
         if noise_ratio_k <= 0.0:
             raise ValueError(f"Wiener noise_ratio_k must be > 0, got {noise_ratio_k}")
         self._kernel_size = kernel_size
@@ -57,7 +59,9 @@ class WienerDeblurPreprocessor(LuminancePreprocessor):
 
         spectrum_g = np.fft.fft2(padded_image)
         transfer_h = np.fft.fft2(shifted_psf)
-        wiener_filter = np.conj(transfer_h) / ((np.abs(transfer_h) ** 2) + self._noise_ratio_k)
+        wiener_filter = np.conj(transfer_h) / (
+            (np.abs(transfer_h) ** 2) + self._noise_ratio_k
+        )
         restored = np.real(np.fft.ifft2(wiener_filter * spectrum_g))[:height, :width]
         return ensure_uint8(restored)
 
@@ -65,8 +69,12 @@ class WienerDeblurPreprocessor(LuminancePreprocessor):
         kernel = np.zeros((self._kernel_size, self._kernel_size), dtype=np.float32)
         center = self._kernel_size // 2
         kernel[center, :] = 1.0
-        rotation_matrix = cv2.getRotationMatrix2D((center, center), self._angle_deg, 1.0)
-        rotated = cv2.warpAffine(kernel, rotation_matrix, (self._kernel_size, self._kernel_size))
+        rotation_matrix = cv2.getRotationMatrix2D(
+            (center, center), self._angle_deg, 1.0
+        )
+        rotated = cv2.warpAffine(
+            kernel, rotation_matrix, (self._kernel_size, self._kernel_size)
+        )
         weight_sum = float(rotated.sum())
         if weight_sum > 0.0:
             rotated /= weight_sum

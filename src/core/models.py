@@ -15,7 +15,8 @@ class BoundingBox:
     def __post_init__(self) -> None:
         if self.x_max <= self.x_min or self.y_max <= self.y_min:
             raise ValueError(
-                f"Invalid bounding box coordinates: ({self.x_min}, {self.y_min}, {self.x_max}, {self.y_max})"
+                "Invalid bounding box coordinates: "
+                f"({self.x_min}, {self.y_min}, {self.x_max}, {self.y_max})"
             )
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError(f"Confidence must be in [0.0, 1.0], got {self.confidence}")

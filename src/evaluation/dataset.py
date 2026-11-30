@@ -46,9 +46,15 @@ class DatasetSummary:
 
 
 class ICDAR2015DatasetLoader:
-    _IMAGE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset({".jpg", ".jpeg", ".png", ".bmp"})
+    _IMAGE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset(
+        {".jpg", ".jpeg", ".png", ".bmp"}
+    )
     _LAYOUT_CANDIDATES: ClassVar[tuple[tuple[str, str, str], ...]] = (
-        ("ch4_training_images", "ch4_training_localization_transcription_gt", "icdar2015"),
+        (
+            "ch4_training_images",
+            "ch4_training_localization_transcription_gt",
+            "icdar2015",
+        ),
         ("ch4_test_images", "Challenge4_Test_Task1_GT", "icdar2015"),
         ("train/images", "train/gt", "icdar2015"),
         ("SROIE2019/train/img", "SROIE2019/train/box", "sroie2019"),
@@ -86,7 +92,9 @@ class ICDAR2015DatasetLoader:
                     source=resolved_source,
                 )
 
-        raise FileNotFoundError(f"Could not detect supported dataset image/gt layout under: {root}")
+        raise FileNotFoundError(
+            f"Could not detect supported dataset image/gt layout under: {root}"
+        )
 
     def load_multiple(
         self,
@@ -95,7 +103,9 @@ class ICDAR2015DatasetLoader:
     ) -> list[DatasetSample]:
         combined: list[DatasetSample] = []
         for source_name, root_dir in sources:
-            combined.extend(self.load_from_root(root_dir=root_dir, split=split, source=source_name))
+            combined.extend(
+                self.load_from_root(root_dir=root_dir, split=split, source=source_name)
+            )
         return combined
 
     def load(
@@ -111,7 +121,8 @@ class ICDAR2015DatasetLoader:
 
         gt_root = Path(gt_dir) if gt_dir is not None else None
         image_files = sorted(
-            path for path in images_path.iterdir()
+            path
+            for path in images_path.iterdir()
             if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS
         )
 
@@ -120,7 +131,9 @@ class ICDAR2015DatasetLoader:
             with Image.open(image_path) as handle:
                 width, height = handle.size
             gt_path = self._resolve_gt_path(image_path, gt_root)
-            annotations = self.parse_ground_truth(gt_path) if gt_path is not None else []
+            annotations = (
+                self.parse_ground_truth(gt_path) if gt_path is not None else []
+            )
             samples.append(
                 DatasetSample(
                     image_path=image_path,
@@ -293,7 +306,9 @@ class ICDAR2015DatasetLoader:
             source_counts=source_counts,
         )
 
-    def export_summary(self, samples: list[DatasetSample], output_dir: Path) -> tuple[Path, Path]:
+    def export_summary(
+        self, samples: list[DatasetSample], output_dir: Path
+    ) -> tuple[Path, Path]:
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
 
@@ -305,7 +320,16 @@ class ICDAR2015DatasetLoader:
         with splits_file.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.writer(handle)
             writer.writerow(
-                ["source", "image_name", "split", "width", "height", "extension", "box_count", "legible_count"]
+                [
+                    "source",
+                    "image_name",
+                    "split",
+                    "width",
+                    "height",
+                    "extension",
+                    "box_count",
+                    "legible_count",
+                ]
             )
             for sample in samples:
                 legible_count = sum(1 for ann in sample.annotations if ann.legible)

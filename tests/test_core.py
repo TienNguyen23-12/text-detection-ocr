@@ -145,7 +145,12 @@ class ImageUtilsTests(unittest.TestCase):
 
         self.assertEqual(reconstructed.shape, sample.shape)
         self.assertEqual(reconstructed.dtype, np.uint8)
-        self.assertLessEqual(int(np.max(np.abs(reconstructed.astype(np.int16) - sample.astype(np.int16)))), 1)
+        self.assertLessEqual(
+            int(
+                np.max(np.abs(reconstructed.astype(np.int16) - sample.astype(np.int16)))
+            ),
+            1,
+        )
 
     def test_crop_bounding_box_clamps_and_handles_out_of_bounds(self) -> None:
         image = np.arange(100 * 80 * 3, dtype=np.uint8).reshape((100, 80, 3))
@@ -154,7 +159,9 @@ class ImageUtilsTests(unittest.TestCase):
         self.assertIsNotNone(cropped)
         self.assertEqual(cropped.shape, (34, 32, 3))
 
-        outside_box = BoundingBox(x_min=200, y_min=200, x_max=220, y_max=220, confidence=0.5)
+        outside_box = BoundingBox(
+            x_min=200, y_min=200, x_max=220, y_max=220, confidence=0.5
+        )
         self.assertIsNone(crop_bounding_box(image, outside_box))
 
     def test_draw_ocr_overlay_does_not_mutate_source(self) -> None:

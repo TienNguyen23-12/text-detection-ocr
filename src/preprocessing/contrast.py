@@ -23,7 +23,9 @@ class ClaheContrastPreprocessor(LuminancePreprocessor):
         if clip_limit <= 0.0:
             raise ValueError(f"clip_limit must be > 0, got {clip_limit}")
         if tile_grid_size[0] <= 0 or tile_grid_size[1] <= 0:
-            raise ValueError(f"tile_grid_size dimensions must be > 0, got {tile_grid_size}")
+            raise ValueError(
+                f"tile_grid_size dimensions must be > 0, got {tile_grid_size}"
+            )
         self._clip_limit = clip_limit
         self._tile_grid_size = tile_grid_size
 
@@ -32,7 +34,9 @@ class ClaheContrastPreprocessor(LuminancePreprocessor):
         return "clahe"
 
     def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
-        clahe = cv2.createCLAHE(clipLimit=self._clip_limit, tileGridSize=self._tile_grid_size)
+        clahe = cv2.createCLAHE(
+            clipLimit=self._clip_limit, tileGridSize=self._tile_grid_size
+        )
         return clahe.apply(channel)
 
 
@@ -69,7 +73,9 @@ class HomomorphicIlluminationPreprocessor(LuminancePreprocessor):
 
         spectrum = np.fft.fftshift(np.fft.fft2(padded))
         transfer = self._build_transfer_matrix(padded_height, padded_width)
-        spatial = np.real(np.fft.ifft2(np.fft.ifftshift(spectrum * transfer)))[:height, :width]
+        spatial = np.real(np.fft.ifft2(np.fft.ifftshift(spectrum * transfer)))[
+            :height, :width
+        ]
         restored = np.expm1(np.clip(spatial, -10.0, 10.0))
 
         if float(np.ptp(restored)) < 1e-6:
@@ -82,9 +88,11 @@ class HomomorphicIlluminationPreprocessor(LuminancePreprocessor):
         u = np.arange(height, dtype=np.float32) - (height / 2.0)
         v = np.arange(width, dtype=np.float32) - (width / 2.0)
         grid_v, grid_u = np.meshgrid(v, u)
-        distance_sq = (grid_u ** 2) + (grid_v ** 2)
-        exponent = -self._slope_c * (distance_sq / (self._cutoff ** 2))
-        return (self._gamma_high - self._gamma_low) * (1.0 - np.exp(exponent)) + self._gamma_low
+        distance_sq = (grid_u**2) + (grid_v**2)
+        exponent = -self._slope_c * (distance_sq / (self._cutoff**2))
+        return (self._gamma_high - self._gamma_low) * (
+            1.0 - np.exp(exponent)
+        ) + self._gamma_low
 
 
 class UnsharpMaskPreprocessor(LuminancePreprocessor):

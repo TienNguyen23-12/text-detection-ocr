@@ -23,14 +23,18 @@ class DocumentAugmentor:
 
         interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
         uint8_image = ensure_uint8(image)
-        resized = cv2.resize(uint8_image, (resized_width, resized_height), interpolation=interpolation)
+        resized = cv2.resize(
+            uint8_image, (resized_width, resized_height), interpolation=interpolation
+        )
 
         pad_left = (target_width - resized_width) // 2
         pad_right = target_width - resized_width - pad_left
         pad_top = (target_height - resized_height) // 2
         pad_bottom = target_height - resized_height - pad_top
 
-        border_color = [pad_value] * resized.shape[2] if resized.ndim == 3 else pad_value
+        border_color = (
+            [pad_value] * resized.shape[2] if resized.ndim == 3 else pad_value
+        )
         padded = cv2.copyMakeBorder(
             resized,
             pad_top,
@@ -113,7 +117,9 @@ class DocumentAugmentor:
     ) -> np.ndarray:
         validate_image(image)
         if kernel_size < 3 or kernel_size % 2 == 0:
-            raise ValueError(f"Motion blur kernel_size must be odd >= 3, got {kernel_size}")
+            raise ValueError(
+                f"Motion blur kernel_size must be odd >= 3, got {kernel_size}"
+            )
 
         kernel = np.zeros((kernel_size, kernel_size), dtype=np.float32)
         center = kernel_size // 2

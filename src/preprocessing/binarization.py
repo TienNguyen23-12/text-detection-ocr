@@ -40,7 +40,9 @@ class AdaptiveThresholdPreprocessor(BasePreprocessor):
         invert: bool = True,
     ) -> None:
         if block_size < 3 or block_size % 2 == 0:
-            raise ValueError(f"block_size must be an odd integer >= 3, got {block_size}")
+            raise ValueError(
+                f"block_size must be an odd integer >= 3, got {block_size}"
+            )
         self._block_size = block_size
         self._c_offset = c_offset
         self._invert = invert
