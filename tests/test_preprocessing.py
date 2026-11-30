@@ -3,6 +3,7 @@ import unittest
 import cv2
 import numpy as np
 
+from src.preprocessing.augmentation import DocumentAugmentor
 from src.preprocessing.binarization import (
     AdaptiveThresholdPreprocessor,
     MorphologyCleanupPreprocessor,
@@ -10,15 +11,18 @@ from src.preprocessing.binarization import (
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
+    GammaContrastPreprocessor,
     HistogramEqualizationPreprocessor,
     HomomorphicIlluminationPreprocessor,
     UnsharpMaskPreprocessor,
 )
 from src.preprocessing.denoise import (
+    AdaptiveMedianDenoisePreprocessor,
     GaussianDenoisePreprocessor,
     MedianDenoisePreprocessor,
 )
 from src.preprocessing.geometry import DeskewPreprocessor
+from src.preprocessing.restoration import WienerDeblurPreprocessor
 
 
 class DenoiseTests(unittest.TestCase):
@@ -53,6 +57,23 @@ class DenoiseTests(unittest.TestCase):
             GaussianDenoisePreprocessor(sigma=0.0)
         with self.assertRaises(ValueError):
             GaussianDenoisePreprocessor(sigma=1.0, kernel_size=4)
+        with self.assertRaises(ValueError):
+            AdaptiveMedianDenoisePreprocessor(max_kernel_size=6)
+
+    def test_adaptive_median_removes_impulses_and_preserves_uncorrupted_pixels(self) -> None:
+        clean = np.tile(np.linspace(80, 180, 32, dtype=np.uint8), (32, 1))
+        noisy = clean.copy()
+        noisy[5:7, 5:7] = 255
+        noisy[20, 20] = 0
+
+        denoiser = AdaptiveMedianDenoisePreprocessor(max_kernel_size=7)
+        output = denoiser.process(noisy)
+
+        self.assertEqual(output.dtype, np.uint8)
+        self.assertEqual(output.shape, noisy.shape)
+        self.assertLess(abs(int(output[5, 5]) - int(clean[5, 5])), 15)
+        self.assertLess(abs(int(output[20, 20]) - int(clean[20, 20])), 15)
+        self.assertEqual(int(output[16, 15]), int(clean[16, 15]))
 
 
 class ContrastTests(unittest.TestCase):
@@ -106,6 +127,43 @@ class ContrastTests(unittest.TestCase):
         self.assertEqual(sharpened.dtype, np.uint8)
         self.assertGreaterEqual(int(sharpened.max() - sharpened.min()), int(soft_edge.max() - soft_edge.min()))
         self.assertGreaterEqual(int(boosted.max() - boosted.min()), int(sharpened.max() - sharpened.min()))
+
+    def test_gamma_transformation_brightens_dark_and_darkens_bright(self) -> None:
+        midtone = np.full((24, 24, 3), 100, dtype=np.uint8)
+        brighter = GammaContrastPreprocessor(gamma=0.5).process(midtone)
+        darker = GammaContrastPreprocessor(gamma=2.0).process(midtone)
+
+        self.assertEqual(brighter.shape, midtone.shape)
+        self.assertEqual(brighter.dtype, np.uint8)
+        self.assertGreater(float(brighter.mean()), float(midtone.mean()))
+        self.assertLess(float(darker.mean()), float(midtone.mean()))
+        with self.assertRaises(ValueError):
+            GammaContrastPreprocessor(gamma=0.0)
+
+
+class RestorationTests(unittest.TestCase):
+    def test_wiener_deblur_reduces_motion_blur_error_and_validates_params(self) -> None:
+        clean = np.full((64, 128), 230, dtype=np.uint8)
+        cv2.putText(clean, "OCR", (18, 46), cv2.FONT_HERSHEY_SIMPLEX, 1.2, 30, 3)
+
+        blurred = DocumentAugmentor().add_motion_blur(clean, kernel_size=7, angle_deg=0.0)
+        restored = WienerDeblurPreprocessor(kernel_size=7, angle_deg=0.0, noise_ratio_k=0.01).process(blurred)
+
+        blurred_mse = float(np.mean((blurred.astype(np.float32) - clean.astype(np.float32)) ** 2))
+        restored_mse = float(np.mean((restored.astype(np.float32) - clean.astype(np.float32)) ** 2))
+
+        self.assertEqual(restored.shape, clean.shape)
+        self.assertEqual(restored.dtype, np.uint8)
+        self.assertLess(restored_mse, blurred_mse)
+
+        tiny = np.full((4, 4), 100, dtype=np.uint8)
+        tiny_out = WienerDeblurPreprocessor(kernel_size=5).process(tiny)
+        self.assertEqual(tiny_out.shape, tiny.shape)
+
+        with self.assertRaises(ValueError):
+            WienerDeblurPreprocessor(kernel_size=4)
+        with self.assertRaises(ValueError):
+            WienerDeblurPreprocessor(noise_ratio_k=0.0)
 
 
 class BinarizationAndMorphologyTests(unittest.TestCase):

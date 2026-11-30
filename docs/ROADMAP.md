@@ -5,7 +5,11 @@
   - **Nguyễn Thành Tiến** (`24110352`) — `165đ` thô (`1.1, 1.3, 2.2, 2.3, 2.4, 3.1, 3.3`) → đạt trần `40/40/40`, tổng `100đ`
   - **Nguyễn Đặng Cao Tường** (`24110375`) — `165đ` thô (`1.2, 1.4, 1.5, 2.1, 2.5, 3.2, 3.4, 3.5`) → đạt trần `40/40/40`, tổng `100đ`
 - **Giáo trình bám sát**: `../digital-image-processing-agent-handbook.md` (14 mục chuẩn Gonzalez & Woods, phù hợp SV năm 3 mới học Xử lý ảnh số)
-- **Dataset**: ICDAR 2015 Scene Text Dataset + ảnh tài liệu / hóa đơn / biển hiệu tự chụp
+- **Dataset (3 bộ dữ liệu chính + ảnh tự chụp)**:
+  1. **ICDAR 2015** — chữ trong cảnh tự nhiên / biển hiệu ngoài trời
+  2. **SROIE 2019** — ảnh hóa đơn scan thực tế
+  3. **FUNSD** — ảnh biểu mẫu / tài liệu scan nhiều trường văn bản
+  4. Ảnh tài liệu / hóa đơn / biển hiệu tự chụp bổ sung (`data/samples/`)
 - **Huấn luyện**: Kaggle GPU (`configs/kaggle.yaml`) cho mạng **Deep CNN cơ bản (Mục 12.2)** → tải weights `.pth` & biểu đồ `loss/accuracy` về máy
 - **Đối chiếu nâng cao**: Bổ sung **OpenCV Pretrained EAST (`.pb`)** qua `cv2.dnn` chỉ để chạy so sánh benchmark & hỗ trợ Demo trên ảnh cảnh ngoài trời nền rối (không tự code/train EAST hay CRNN/CRAFT)
 - **Demo**: `PyQt6` Desktop (Ảnh / Video / Camera + dải ảnh trung gian từng bước DIP)
@@ -21,7 +25,7 @@
 | **1.3** | Mô hình Detection & OCR (Classical Morphology + Deep CNN Mục 12.2 + Tesseract + OpenCV EAST `.pb` đối chiếu) | **Tiến** (`24110352`) | Phase 4A, Phase 4B |
 | **1.4** | Cải tiến lai DIP kết hợp mô hình (tối ưu tiền xử lý ảnh & ROI trước OCR, ablation từng bước DIP) | **Tường** (`24110375`) | Phase 3A, Phase 5A |
 | **1.5** | Ứng dụng Demo Desktop `PyQt6` (Ảnh / Video / Camera + ảnh trung gian + kết quả OCR) | **Tường** (`24110375`) | Phase 5B |
-| **2.1** | Tập dữ liệu thực tế ICDAR 2015 + ảnh tự chụp, thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tường** (`24110375`) | Phase 3B, Phase 4B |
+| **2.1** | 3 tập dữ liệu thực tế (**ICDAR 2015 + SROIE 2019 + FUNSD**) + ảnh tự chụp, thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tường** (`24110375`) | Phase 3B, Phase 4B |
 | **2.2** | Bộ chỉ số đánh giá định lượng (`IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`) | **Tiến** (`24110352`) | Phase 5A |
 | **2.3** | Phân tích trực quan ca đúng / ca sai & hạn chế của dữ liệu / thuật toán | **Tiến** (`24110352`) | Phase 5A |
 | **2.4** | So sánh định lượng các cấu hình (Baseline cổ điển vs DIP cổ điển vs DIP + Deep CNN vs OpenCV EAST `.pb`) | **Tiến** (`24110352`) | Phase 4A, Phase 5A |
@@ -95,23 +99,25 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 - **Phụ trách chính**: **Tường** (`1.2`, `1.4`)
 - **Kiến thức bám sát `digital-image-processing-agent-handbook.md`**:
   - Mục 6.1–6.2 & Mục 13: Xử lý ảnh màu trên **kênh `I` của không gian màu `HSI`**, giữ nguyên `H` và `S` để không lệch tông màu.
-  - Mục 3.2 & 3.4: Lọc trung vị (nhiễu muối tiêu), lọc Gaussian (`kernel >= ceil(6*sigma)` lẻ, `BORDER_REFLECT`), cân bằng lược đồ toàn cục (HE), CLAHE (Mục 13), Unsharp Masking / Highboost.
+  - Mục 3.1, 3.2 & 3.4: Biến đổi Gamma ($s = c r^\gamma$), lọc trung vị (nhiễu muối tiêu), lọc Gaussian (`kernel >= ceil(6*sigma)` lẻ, `BORDER_REFLECT`), cân bằng lược đồ toàn cục (HE), CLAHE (Mục 13), Unsharp Masking / Highboost.
   - Mục 4.2 & 4.4: Lọc đồng cấu (Homomorphic Filtering) đệm `2M × 2N` xử lý chiếu sáng không đều.
+  - Mục 5.3 & 5.4: Lọc trung vị thích nghi (Adaptive Median 2 cấp A/B) và khôi phục mờ chuyển động bằng lọc Wiener tham số $K$ đệm `2M × 2N`.
   - Mục 9.1, 9.3 & 10.2: Phân ngưỡng Otsu, phân ngưỡng cục bộ, Hình thái học (`open`, `close`, `tophat`, `blackhat`), chỉnh nghiêng (`Deskew`).
 - **Files do Tường phụ trách**:
   - `src/preprocessing/base.py` (`LuminancePreprocessor` dùng không gian `HSI`)
-  - `src/preprocessing/denoise.py` (`MedianDenoisePreprocessor`, `GaussianDenoisePreprocessor`)
-  - `src/preprocessing/contrast.py` (`HistogramEqualizationPreprocessor`, `ClaheContrastPreprocessor`, `HomomorphicIlluminationPreprocessor`, `UnsharpMaskPreprocessor`)
+  - `src/preprocessing/denoise.py` (`MedianDenoisePreprocessor`, `GaussianDenoisePreprocessor`, `AdaptiveMedianDenoisePreprocessor`)
+  - `src/preprocessing/contrast.py` (`HistogramEqualizationPreprocessor`, `ClaheContrastPreprocessor`, `HomomorphicIlluminationPreprocessor`, `UnsharpMaskPreprocessor`, `GammaContrastPreprocessor`)
+  - `src/preprocessing/restoration.py` (`WienerDeblurPreprocessor`)
   - `src/preprocessing/binarization.py` (`OtsuThresholdPreprocessor`, `AdaptiveThresholdPreprocessor`, `MorphologyCleanupPreprocessor`)
   - `src/preprocessing/geometry.py` (`DeskewPreprocessor`)
   - `tests/test_preprocessing.py`
 
 ---
 
-### Phase 3B — Dataset ICDAR 2015, Augmentation & Kaggle Config `[ĐÃ XONG]`
+### Phase 3B — Đa Dataset (ICDAR 2015 + SROIE 2019 + FUNSD), Augmentation & Kaggle Config `[ĐÃ XONG]`
 - **Phụ trách chính**: **Tường** (`2.1`, chuẩn bị `2.5`)
 - **Files do Tường phụ trách**:
-  - `src/evaluation/dataset.py` (`ICDAR2015DatasetLoader`: đọc quad + nhãn, tự nhận cấu trúc Kaggle & local, split `train/val/test`, xuất `dataset_summary.json` & `dataset_splits.csv`)
+  - `src/evaluation/dataset.py` (`ICDAR2015DatasetLoader`: hỗ trợ cả 3 bộ **ICDAR 2015**, **SROIE 2019**, **FUNSD JSON** qua `load_from_root` & `load_multiple`, tự nhận cấu trúc Kaggle & local, split `train/val/test`, xuất `dataset_summary.json` theo từng nguồn & `dataset_splits.csv`)
   - `src/preprocessing/augmentation.py` (`DocumentAugmentor`: `resize_with_pad`, `normalize_zero_one`, `adjust_brightness_contrast`, `rotate`, `add_salt_pepper_noise`, `add_gaussian_noise`, `add_motion_blur` — đúng Mục 5.2 & 5.4)
   - `configs/kaggle.yaml`
   - `tests/test_dataset.py`
@@ -126,7 +132,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
   - `src/detection/text_region_cnn.py`: `TextRegionCNN` + `HybridCNNTextDetector` (Mục 12.2: mạng Deep CNN cơ bản gồm `Conv2D + ReLU + MaxPool2D` → `Flatten` → `Linear + Softmax`, `CrossEntropyLoss` + `Adam`; nhận vùng ứng viên cổ điển và phân loại `Text` vs `Non-Text` để loại bỏ false positives)
   - `src/detection/east_pretrained.py`: `OpenCVEastTextDetector` (chỉ nạp model pretrained `frozen_east_text_detection.pb` có sẵn qua `cv2.dnn.readNet` + `NMSBoxes` để chạy **so sánh benchmark** và hỗ trợ **Demo** trên ảnh cảnh ngoài trời phức tạp — không tự code/train kiến trúc EAST)
   - `src/recognition/tesseract_ocr.py`: `TesseractTextRecognizer` (bọc `pytesseract` đọc văn bản từ ROI đã tiền xử lý DIP)
-  - `src/recognition/character_cnn.py` *(mở rộng bám Mục 11.2 & 12.2)*: `CharacterCNNNet` + `CharacterCNNRecognizer` (tách ký tự bằng Connected Components Mục 9.2 rồi phân loại ký tự bằng Deep CNN cơ bản Mục 12.2)
+  - `src/recognition/character_cnn.py` *(bám Mục 11.2, 12.1 & 12.2)*: `CharacterCNNNet` + `CharacterCNNRecognizer` (tách ký tự bằng Connected Components Mục 9.2 rồi phân loại bằng Deep CNN cơ bản Mục 12.2; kèm bộ phân loại cổ điển **7 Hu Moments + Minimum Distance Mục 11.2 & 12.1** để so sánh đối chiếu)
   - `tests/test_models.py`: Test detector cổ điển trên ảnh chữ giả lập, test forward/predict của `TextRegionCNN`, `HybridCNNTextDetector`, `CharacterCNNRecognizer`, và mock test cho `OpenCVEastTextDetector` & `TesseractTextRecognizer`
 - **Điều kiện xong Phase 4A**: Toàn bộ unit test cũ + `test_models.py` pass, commit `feat(models): add classical, Deep CNN, Tesseract, and pretrained EAST modules`.
 
@@ -136,7 +142,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 - **Phụ trách song song theo file**:
   - **Tiến** (`1.3`, yêu cầu biểu đồ train của PDF mục 2):
     - `src/pipeline/config_loader.py`: Load và merge `configs/default.yaml` + `configs/kaggle.yaml`
-    - `src/pipeline/train_text_cnn.py`: Trích patch `Text` / `Non-Text` từ ICDAR 2015, train `TextRegionCNN` (Mục 12.2) trên Kaggle GPU bằng `CrossEntropyLoss` + `Adam`, lưu `best_text_cnn.pth`, `history.csv`, vẽ biểu đồ `Train/Val Loss` & `Accuracy`
+    - `src/pipeline/train_text_cnn.py`: Trích patch `Text` / `Non-Text` từ 3 bộ **ICDAR 2015 + SROIE 2019 + FUNSD**, train `TextRegionCNN` (Mục 12.2) trên Kaggle GPU bằng `CrossEntropyLoss` + `Adam`, lưu `best_text_cnn.pth`, `history.csv`, vẽ biểu đồ `Train/Val Loss` & `Accuracy`
   - **Tường** (`1.2`, `2.1`, chuẩn bị hình cho `3.3`):
     - `src/evaluation/visualize_steps.py`: Xuất lưới ảnh trước/sau từng bước tiền xử lý DIP (HSI-I, Median/Gaussian, HE vs CLAHE, Homomorphic, Unsharp, Otsu, Morphology, Deskew) và biểu đồ thống kê phân bố dataset vào `outputs/`
     - Thu thập & chuẩn hóa ~20–30 ảnh tài liệu / hóa đơn / biển hiệu tự chụp để kiểm thử thực tế

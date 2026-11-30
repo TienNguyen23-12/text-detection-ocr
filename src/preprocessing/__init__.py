@@ -7,21 +7,26 @@ from src.preprocessing.binarization import (
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
+    GammaContrastPreprocessor,
     HistogramEqualizationPreprocessor,
     HomomorphicIlluminationPreprocessor,
     UnsharpMaskPreprocessor,
 )
 from src.preprocessing.denoise import (
+    AdaptiveMedianDenoisePreprocessor,
     GaussianDenoisePreprocessor,
     MedianDenoisePreprocessor,
 )
 from src.preprocessing.geometry import DeskewPreprocessor
+from src.preprocessing.restoration import WienerDeblurPreprocessor
 
 __all__ = [
+    "AdaptiveMedianDenoisePreprocessor",
     "AdaptiveThresholdPreprocessor",
     "ClaheContrastPreprocessor",
     "DeskewPreprocessor",
     "DocumentAugmentor",
+    "GammaContrastPreprocessor",
     "GaussianDenoisePreprocessor",
     "HistogramEqualizationPreprocessor",
     "HomomorphicIlluminationPreprocessor",
@@ -30,5 +35,6 @@ __all__ = [
     "MorphologyCleanupPreprocessor",
     "OtsuThresholdPreprocessor",
     "UnsharpMaskPreprocessor",
+    "WienerDeblurPreprocessor",
     "compute_gaussian_kernel_size",
 ]

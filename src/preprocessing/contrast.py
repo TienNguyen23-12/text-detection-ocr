@@ -113,3 +113,20 @@ class UnsharpMaskPreprocessor(LuminancePreprocessor):
         detail_mask = float_channel - blurred
         sharpened = float_channel + (self._weight_k * detail_mask)
         return ensure_uint8(sharpened)
+
+
+class GammaContrastPreprocessor(LuminancePreprocessor):
+    def __init__(self, gamma: float = 1.0, gain_c: float = 1.0) -> None:
+        if gamma <= 0.0 or gain_c <= 0.0:
+            raise ValueError("Gamma and gain_c must be strictly positive")
+        self._gamma = gamma
+        self._gain_c = gain_c
+
+    @property
+    def name(self) -> str:
+        return "gamma"
+
+    def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
+        normalized = to_float32(channel) / 255.0
+        transformed = self._gain_c * np.power(normalized, self._gamma)
+        return ensure_uint8(np.clip(transformed, 0.0, 1.0) * 255.0)

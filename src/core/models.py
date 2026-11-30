@@ -72,3 +72,5 @@ class EvaluationMetrics:
     word_accuracy: float
     character_error_rate: float
     fps: float
+    mean_average_precision: float = 0.0
+    word_error_rate: float = 0.0
