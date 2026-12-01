@@ -1,0 +1,432 @@
+import argparse
+import csv
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from src.core.image_utils import draw_ocr_overlay
+from src.core.models import EvaluationMetrics, RecognizedText
+from src.detection import ClassicalMorphologyTextDetector, OpenCVEastTextDetector
+from src.evaluation.dataset import DatasetSample, ICDAR2015DatasetLoader
+from src.evaluation.metrics import OCREvaluator
+from src.pipeline.config_loader import load_merged_config
+from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
+from src.preprocessing import (
+    ClaheContrastPreprocessor,
+    DeskewPreprocessor,
+    GaussianDenoisePreprocessor,
+    HomomorphicIlluminationPreprocessor,
+    UnsharpMaskPreprocessor,
+)
+from src.recognition import TesseractTextRecognizer
+
+
+@dataclass(frozen=True)
+class SampleEvaluationRecord:
+    image_path: Path
+    source: str
+    f1_score: float
+    mean_iou: float
+    word_accuracy: float
+    character_error_rate: float
+    elapsed_ms: float
+    prediction_count: int
+    ground_truth_count: int
+    predictions: list[RecognizedText]
+    ground_truths: list[RecognizedText]
+
+
+@dataclass(frozen=True)
+class BenchmarkRunResult:
+    config_name: str
+    sample_count: int
+    metrics: EvaluationMetrics
+    sample_records: list[SampleEvaluationRecord]
+
+
+def build_default_benchmark_pipelines(
+    cnn_weights_path: Path | None = None,
+    east_model_path: Path | None = None,
+    tesseract_cmd: str | None = None,
+    language: str = "eng",
+) -> dict[str, TextDetectionOCRPipeline]:
+    recognizer = TesseractTextRecognizer(language=language, tesseract_cmd=tesseract_cmd)
+    dip_preprocessors = [
+        GaussianDenoisePreprocessor(sigma=1.0),
+        ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
+        DeskewPreprocessor(),
+    ]
+    roi_enhancers = [
+        ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(4, 4)),
+        UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.0),
+        DeskewPreprocessor(),
+    ]
+
+    pipelines: dict[str, TextDetectionOCRPipeline] = {
+        "1_classical_baseline": TextDetectionOCRPipeline(
+            preprocessors=[],
+            detector=ClassicalMorphologyTextDetector(),
+            recognizer=recognizer,
+        ),
+        "2_dip_classical": TextDetectionOCRPipeline(
+            preprocessors=dip_preprocessors,
+            detector=ClassicalMorphologyTextDetector(),
+            recognizer=recognizer,
+        ),
+    }
+
+    if cnn_weights_path is not None and Path(cnn_weights_path).is_file():
+        from src.detection import HybridCNNTextDetector
+
+        pipelines["3_dip_hybrid_cnn"] = TextDetectionOCRPipeline(
+            preprocessors=[
+                GaussianDenoisePreprocessor(sigma=1.0),
+                HomomorphicIlluminationPreprocessor(
+                    gamma_low=0.5, gamma_high=1.5, cutoff=30.0
+                ),
+                ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
+                DeskewPreprocessor(),
+            ],
+            detector=HybridCNNTextDetector(
+                weights_path=cnn_weights_path,
+                confidence_threshold=0.5,
+            ),
+            recognizer=recognizer,
+            roi_preprocessors=roi_enhancers,
+        )
+
+    if east_model_path is not None and Path(east_model_path).is_file():
+        pipelines["4_dip_east_pretrained"] = TextDetectionOCRPipeline(
+            preprocessors=[
+                GaussianDenoisePreprocessor(sigma=1.0),
+                ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
+            ],
+            detector=OpenCVEastTextDetector(model_path=east_model_path),
+            recognizer=recognizer,
+            roi_preprocessors=roi_enhancers,
+        )
+
+    return pipelines
+
+
+class BenchmarkRunner:
+    def __init__(
+        self,
+        evaluator: OCREvaluator | None = None,
+        ignore_illegible: bool = True,
+    ) -> None:
+        self._evaluator = (
+            evaluator
+            if evaluator is not None
+            else OCREvaluator(iou_threshold=0.5, ignore_illegible=ignore_illegible)
+        )
+        self._ignore_illegible = ignore_illegible
+
+    def evaluate_pipeline(
+        self,
+        config_name: str,
+        pipeline: TextDetectionOCRPipeline,
+        samples: list[DatasetSample],
+        max_samples: int | None = None,
+    ) -> BenchmarkRunResult:
+        selected = samples[:max_samples] if max_samples is not None else list(samples)
+        if not selected:
+            raise ValueError("Cannot evaluate benchmark on empty sample list")
+
+        all_predictions: list[list[RecognizedText]] = []
+        all_ground_truths: list[list[RecognizedText]] = []
+        latencies_ms: list[float] = []
+        records: list[SampleEvaluationRecord] = []
+
+        for sample in selected:
+            image = cv2.imread(str(sample.image_path))
+            if image is None:
+                raise FileNotFoundError(
+                    f"Unable to read benchmark image: {sample.image_path}"
+                )
+            gt_items = self._sample_to_ground_truths(sample)
+            result = pipeline.run(image)
+
+            sample_metrics = self._evaluator.evaluate(
+                [result.detections], [gt_items], [result.elapsed_ms]
+            )
+            all_predictions.append(result.detections)
+            all_ground_truths.append(gt_items)
+            latencies_ms.append(result.elapsed_ms)
+            records.append(
+                SampleEvaluationRecord(
+                    image_path=sample.image_path,
+                    source=sample.source,
+                    f1_score=sample_metrics.f1_score,
+                    mean_iou=sample_metrics.mean_iou,
+                    word_accuracy=sample_metrics.word_accuracy,
+                    character_error_rate=sample_metrics.character_error_rate,
+                    elapsed_ms=result.elapsed_ms,
+                    prediction_count=len(result.detections),
+                    ground_truth_count=len(gt_items),
+                    predictions=result.detections,
+                    ground_truths=gt_items,
+                )
+            )
+
+        overall_metrics = self._evaluator.evaluate(
+            all_predictions, all_ground_truths, latencies_ms
+        )
+        return BenchmarkRunResult(
+            config_name=config_name,
+            sample_count=len(selected),
+            metrics=overall_metrics,
+            sample_records=records,
+        )
+
+    def run_suite(
+        self,
+        pipelines: dict[str, TextDetectionOCRPipeline],
+        samples: list[DatasetSample],
+        output_dir: Path,
+        max_samples: int | None = None,
+        num_visual_cases: int = 3,
+    ) -> list[BenchmarkRunResult]:
+        if not pipelines:
+            raise ValueError("pipelines mapping must not be empty")
+
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        results: list[BenchmarkRunResult] = []
+
+        for config_name, pipeline in pipelines.items():
+            run_result = self.evaluate_pipeline(
+                config_name=config_name,
+                pipeline=pipeline,
+                samples=samples,
+                max_samples=max_samples,
+            )
+            results.append(run_result)
+            if num_visual_cases > 0:
+                self.save_case_visualizations(
+                    run_result=run_result,
+                    output_dir=out_dir / "cases",
+                    num_cases=num_visual_cases,
+                )
+
+        self.save_comparison_csv(results, out_dir / "benchmark_comparison.csv")
+        return results
+
+    def save_comparison_csv(
+        self, results: list[BenchmarkRunResult], output_path: Path
+    ) -> Path:
+        csv_path = Path(output_path)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with csv_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "config_name",
+                    "sample_count",
+                    "precision",
+                    "recall",
+                    "f1_score",
+                    "mean_iou",
+                    "mAP",
+                    "word_accuracy",
+                    "cer",
+                    "wer",
+                    "fps",
+                ]
+            )
+            for item in results:
+                m = item.metrics
+                writer.writerow(
+                    [
+                        item.config_name,
+                        item.sample_count,
+                        f"{m.precision:.6f}",
+                        f"{m.recall:.6f}",
+                        f"{m.f1_score:.6f}",
+                        f"{m.mean_iou:.6f}",
+                        f"{m.mean_average_precision:.6f}",
+                        f"{m.word_accuracy:.6f}",
+                        f"{m.character_error_rate:.6f}",
+                        f"{m.word_error_rate:.6f}",
+                        f"{m.fps:.4f}",
+                    ]
+                )
+        return csv_path
+
+    def save_case_visualizations(
+        self,
+        run_result: BenchmarkRunResult,
+        output_dir: Path,
+        num_cases: int = 3,
+    ) -> list[Path]:
+        if num_cases <= 0 or not run_result.sample_records:
+            return []
+
+        cases_dir = Path(output_dir)
+        cases_dir.mkdir(parents=True, exist_ok=True)
+        ranked = sorted(
+            run_result.sample_records,
+            key=lambda item: (
+                item.f1_score,
+                item.word_accuracy,
+                -item.character_error_rate,
+            ),
+            reverse=True,
+        )
+        success_records = ranked[:num_cases]
+        failure_records = list(reversed(ranked[-num_cases:]))
+
+        saved: list[Path] = []
+        for idx, record in enumerate(success_records, start=1):
+            path = cases_dir / (
+                f"success_{run_result.config_name}_{idx:02d}_{record.image_path.stem}.png"
+            )
+            saved.append(
+                self._render_side_by_side(record, run_result.config_name, path)
+            )
+
+        for idx, record in enumerate(failure_records, start=1):
+            path = cases_dir / (
+                f"failure_{run_result.config_name}_{idx:02d}_{record.image_path.stem}.png"
+            )
+            saved.append(
+                self._render_side_by_side(record, run_result.config_name, path)
+            )
+
+        return saved
+
+    def _render_side_by_side(
+        self,
+        record: SampleEvaluationRecord,
+        config_name: str,
+        output_path: Path,
+    ) -> Path:
+        image = cv2.imread(str(record.image_path))
+        if image is None:
+            raise FileNotFoundError(f"Unable to read image: {record.image_path}")
+
+        gt_canvas = draw_ocr_overlay(image, record.ground_truths)
+        pred_canvas = draw_ocr_overlay(image, record.predictions)
+        combined = np.hstack([gt_canvas, pred_canvas])
+
+        banner_height = 34
+        width = combined.shape[1]
+        banner = np.full((banner_height, width, 3), 245, dtype=np.uint8)
+        cv2.putText(
+            banner,
+            f"GT ({record.ground_truth_count} boxes)",
+            (10, 23),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 130, 0),
+            2,
+        )
+        right_label = (
+            f"{config_name} | F1={record.f1_score:.2f} "
+            f"| CER={record.character_error_rate:.2f}"
+        )
+        cv2.putText(
+            banner,
+            right_label,
+            (width // 2 + 10, 23),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (180, 0, 0),
+            2,
+        )
+        stacked = np.vstack([banner, combined])
+        cv2.imwrite(str(output_path), stacked)
+        return output_path
+
+    def _sample_to_ground_truths(self, sample: DatasetSample) -> list[RecognizedText]:
+        items: list[RecognizedText] = []
+        for ann in sample.annotations:
+            if self._ignore_illegible and not ann.legible:
+                continue
+            items.append(
+                RecognizedText(
+                    box=ann.box,
+                    text=ann.transcription,
+                    confidence=1.0,
+                )
+            )
+        return items
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Benchmark 4 OCR pipeline configurations on test split"
+    )
+    parser.add_argument(
+        "--base-config", type=Path, default=Path("configs/default.yaml")
+    )
+    parser.add_argument(
+        "--override-config", type=Path, default=Path("configs/kaggle.yaml")
+    )
+    parser.add_argument(
+        "--cnn-weights", type=Path, default=Path("outputs/best_text_cnn.pth")
+    )
+    parser.add_argument("--east-model", type=Path, default=None)
+    parser.add_argument("--tesseract-cmd", type=str, default=None)
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs/benchmark"))
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--num-visual-cases", type=int, default=3)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    override_cfg = args.override_config if args.override_config.is_file() else None
+    config = load_merged_config(args.base_config, override_config_path=override_cfg)
+
+    loader = ICDAR2015DatasetLoader()
+    raw_sources = config.get("datasets", [])
+    sources = [
+        (str(entry["name"]), Path(entry["root"]))
+        for entry in raw_sources
+        if Path(entry["root"]).exists()
+    ]
+    if not sources:
+        raise FileNotFoundError("No configured dataset directories exist on disk")
+
+    all_samples = loader.load_multiple(sources)
+    dataset_cfg = config.get("dataset", {})
+    assigned = loader.split_samples(
+        all_samples,
+        train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
+        val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
+        test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
+        seed=int(dataset_cfg.get("seed", 42)),
+    )
+    test_samples = [item for item in assigned if item.split == "test"] or assigned
+
+    iou_threshold = float(config.get("evaluation", {}).get("iou_threshold", 0.5))
+    language = str(config.get("recognition", {}).get("language", "eng"))
+    pipelines = build_default_benchmark_pipelines(
+        cnn_weights_path=args.cnn_weights,
+        east_model_path=args.east_model,
+        tesseract_cmd=args.tesseract_cmd,
+        language=language,
+    )
+    runner = BenchmarkRunner(evaluator=OCREvaluator(iou_threshold=iou_threshold))
+    results = runner.run_suite(
+        pipelines=pipelines,
+        samples=test_samples,
+        output_dir=args.output_dir,
+        max_samples=args.max_samples,
+        num_visual_cases=args.num_visual_cases,
+    )
+    for res in results:
+        print(
+            f"{res.config_name}: F1={res.metrics.f1_score:.4f}, "
+            f"mAP={res.metrics.mean_average_precision:.4f}, "
+            f"CER={res.metrics.character_error_rate:.4f}, "
+            f"FPS={res.metrics.fps:.2f}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
