@@ -159,6 +159,11 @@ class HybridCNNTextDetector(BaseTextDetector):
             )
         return accepted
 
+    def reload_weights(self, weights_path: str | Path) -> None:
+        self._load_weights(Path(weights_path))
+        self._model.to(self._device)
+        self._model.eval()
+
     def _load_weights(self, weights_path: Path) -> None:
         if not weights_path.is_file():
             raise FileNotFoundError(f"CNN weights file not found: {weights_path}")

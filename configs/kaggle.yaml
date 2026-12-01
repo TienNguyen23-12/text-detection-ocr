@@ -13,9 +13,26 @@ datasets:
   - name: funsd
     format: funsd
     root: /kaggle/input/funsdform-understanding-noisy-scanned-documents
+  - name: feedback
+    format: icdar
+    root: /kaggle/input/ocr-feedback-dataset
+    train_only: true
 
 paths:
   output_dir: /kaggle/working/outputs
+
+feedback_sync:
+  dataset_dir: data/feedback_dataset
+  dataset_slug: tiennguyen2312/ocr-feedback-dataset
+  dataset_title: OCR Verified Feedback Dataset
+  kernel_slug: tiennguyen2312/xlas-hcm-ute
+  kernel_dir: data/kaggle_kernel
+  weights_output_dir: outputs
+  weights_filename: best_text_cnn.pth
+  min_confidence: 0.5
+  batch_sync_threshold: 10
+  auto_push_dataset: true
+  auto_trigger_training: true
 
 dataset:
   train_ratio: 0.7
