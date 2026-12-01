@@ -38,7 +38,9 @@ def _load_pyplot() -> Any:
 
 
 class DIPStepVisualizer:
-    _IMAGE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset({".jpg", ".jpeg", ".png", ".bmp"})
+    _IMAGE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset(
+        {".jpg", ".jpeg", ".png", ".bmp"}
+    )
 
     def build_default_steps(self) -> list[BasePreprocessor]:
         return [
@@ -48,7 +50,9 @@ class DIPStepVisualizer:
             GammaContrastPreprocessor(gamma=0.7),
             HistogramEqualizationPreprocessor(),
             ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
-            HomomorphicIlluminationPreprocessor(gamma_low=0.5, gamma_high=1.5, cutoff=30.0),
+            HomomorphicIlluminationPreprocessor(
+                gamma_low=0.5, gamma_high=1.5, cutoff=30.0
+            ),
             UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.0),
             WienerDeblurPreprocessor(kernel_size=5, angle_deg=0.0, noise_ratio_k=0.01),
             OtsuThresholdPreprocessor(invert=False),
@@ -94,13 +98,21 @@ class DIPStepVisualizer:
         for step in active_steps:
             if sequential:
                 step_input = current
-            elif isinstance(step, MorphologyCleanupPreprocessor) and last_binary is not None:
+            elif (
+                isinstance(step, MorphologyCleanupPreprocessor)
+                and last_binary is not None
+            ):
                 step_input = last_binary
             else:
                 step_input = source
 
             processed = ensure_uint8(step.process(step_input))
-            if isinstance(step, (OtsuThresholdPreprocessor, AdaptiveThresholdPreprocessor)) and last_binary is None:
+            if (
+                isinstance(
+                    step, (OtsuThresholdPreprocessor, AdaptiveThresholdPreprocessor)
+                )
+                and last_binary is None
+            ):
                 last_binary = processed
             if sequential:
                 current = processed
@@ -125,14 +137,16 @@ class DIPStepVisualizer:
         if dpi <= 0:
             raise ValueError(f"dpi must be > 0, got {dpi}")
 
-        artifacts = self.collect_step_artifacts(image=image, steps=steps, sequential=sequential)
+        artifacts = self.collect_step_artifacts(
+            image=image, steps=steps, sequential=sequential
+        )
         plt = _load_pyplot()
         rows = math.ceil(len(artifacts) / columns)
         figure, axes = plt.subplots(rows, columns, figsize=(columns * 3.6, rows * 3.0))
         flat_axes = np.atleast_1d(axes).ravel()
 
         try:
-            for axis, artifact in zip(flat_axes, artifacts):
+            for axis, artifact in zip(flat_axes, artifacts, strict=False):
                 self._render_artifact_on_axis(axis, artifact)
 
             for axis in flat_axes[len(artifacts) :]:
@@ -212,8 +226,15 @@ class DIPStepVisualizer:
         figure, axes = plt.subplots(2, 2, figsize=(11.5, 8.5))
 
         try:
-            self._plot_bar_counts(axes[0, 0], resolved_summary.source_counts, "Images by Dataset Source", "Source")
-            self._plot_bar_counts(axes[0, 1], resolved_summary.split_counts, "Images by Split", "Split")
+            self._plot_bar_counts(
+                axes[0, 0],
+                resolved_summary.source_counts,
+                "Images by Dataset Source",
+                "Source",
+            )
+            self._plot_bar_counts(
+                axes[0, 1], resolved_summary.split_counts, "Images by Split", "Split"
+            )
             self._plot_bar_counts(
                 axes[1, 0],
                 {
@@ -266,7 +287,10 @@ class DIPStepVisualizer:
                 longest_side = max(width, height)
                 if longest_side > max_side:
                     scale = max_side / longest_side
-                    resized_size = (max(1, round(width * scale)), max(1, round(height * scale)))
+                    resized_size = (
+                        max(1, round(width * scale)),
+                        max(1, round(height * scale)),
+                    )
                     oriented = oriented.resize(resized_size, Image.Resampling.LANCZOS)
                 destination = target_dir / f"{clean_prefix}_{index:02d}.jpg"
                 oriented.save(destination, format="JPEG", quality=92)
@@ -274,7 +298,9 @@ class DIPStepVisualizer:
 
         return saved_paths
 
-    def _render_artifact_on_axis(self, axis: Any, artifact: PipelineStageArtifact) -> None:
+    def _render_artifact_on_axis(
+        self, axis: Any, artifact: PipelineStageArtifact
+    ) -> None:
         if artifact.image.ndim == 2:
             axis.imshow(artifact.image, cmap="gray", vmin=0, vmax=255)
         else:
@@ -293,13 +319,15 @@ class DIPStepVisualizer:
         axis.set_xlabel(x_label)
         axis.set_ylabel("Count")
         if not counts:
-            axis.text(0.5, 0.5, "No data", ha="center", va="center", transform=axis.transAxes)
+            axis.text(
+                0.5, 0.5, "No data", ha="center", va="center", transform=axis.transAxes
+            )
             return
 
         labels = list(counts.keys())
         values = [counts[label] for label in labels]
         bars = axis.bar(labels, values, color="#2b6cb0")
-        for bar, value in zip(bars, values):
+        for bar, value in zip(bars, values, strict=True):
             axis.text(
                 bar.get_x() + bar.get_width() / 2.0,
                 value,
@@ -314,7 +342,14 @@ class DIPStepVisualizer:
         axis.set_xlabel("Width (px)")
         axis.set_ylabel("Height (px)")
         if not samples:
-            axis.text(0.5, 0.5, "No samples", ha="center", va="center", transform=axis.transAxes)
+            axis.text(
+                0.5,
+                0.5,
+                "No samples",
+                ha="center",
+                va="center",
+                transform=axis.transAxes,
+            )
             return
 
         grouped: dict[str, tuple[list[int], list[int]]] = {}
@@ -332,19 +367,25 @@ def _parse_dataset_roots(raw_entries: list[str]) -> list[tuple[str, Path]]:
     parsed: list[tuple[str, Path]] = []
     for entry in raw_entries:
         if "=" not in entry:
-            raise ValueError(f"Expected dataset entry in 'name=path' format, got: {entry}")
+            raise ValueError(
+                f"Expected dataset entry in 'name=path' format, got: {entry}"
+            )
         name, raw_path = entry.split("=", maxsplit=1)
         parsed.append((name.strip(), Path(raw_path.strip())))
     return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate Phase 4B DIP and dataset visuals")
+    parser = argparse.ArgumentParser(
+        description="Generate Phase 4B DIP and dataset visuals"
+    )
     parser.add_argument("--image", type=Path, default=None)
     parser.add_argument("--samples-raw-dir", type=Path, default=None)
     parser.add_argument("--samples-dir", type=Path, default=Path("data/samples"))
     parser.add_argument("--dataset-root", action="append", default=[])
-    parser.add_argument("--output-dir", type=Path, default=Path("outputs/phase4b_visuals"))
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path("outputs/phase4b_visuals")
+    )
     parser.add_argument("--sequential", action="store_true")
     parser.add_argument("--max-side", type=int, default=1280)
     args = parser.parse_args(argv)
