@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+
+HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+"$HOOK_DIR/pre-commit"
+
+if [ -x ".venv/Scripts/pytest.exe" ]; then
+    PYTEST=".venv/Scripts/pytest.exe"
+elif [ -x ".venv/bin/pytest" ]; then
+    PYTEST=".venv/bin/pytest"
+else
+    echo "[pre-push] pytest not found in .venv. Run: pip install --group dev"
+    exit 1
+fi
+
+echo "[pre-push] Running pytest..."
+"$PYTEST" -v

@@ -36,3 +36,11 @@ To auto-format code before committing:
 ```bash
 ruff format .
 ```
+
+## Local Git Hooks (Pre-Commit & Pre-Push)
+
+Enable the shared repository hooks once after cloning/pulling so Git automatically runs lint, format, zero-comment, YAML, and `pytest` checks before commits and pushes:
+
+```bash
+git config core.hooksPath .githooks
+```
