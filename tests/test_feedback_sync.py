@@ -1,0 +1,359 @@
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from src.core.models import BoundingBox, PipelineResult, RecognizedText
+from src.evaluation.dataset import ICDAR2015DatasetLoader
+from src.pipeline.feedback_sync import (
+    CommandResult,
+    FeedbackDatasetStore,
+    FeedbackRetrainWorkflow,
+    KaggleSyncClient,
+    KaggleSyncConfig,
+    main,
+)
+from src.pipeline.train_text_cnn import load_dataset_splits_from_config
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+
+
+class _FakeCommandRunner:
+    def __init__(self, responses: list[CommandResult]) -> None:
+        self._responses = list(responses)
+        self.commands: list[list[str]] = []
+
+    def run(self, command: list[str], cwd: Path | None = None) -> CommandResult:
+        self.commands.append(list(command))
+        if not self._responses:
+            return CommandResult(returncode=0, stdout="ok", stderr="")
+        return self._responses.pop(0)
+
+
+class _PullWeightsCommandRunner:
+    def __init__(self, weights_subpath: str = "outputs/best_text_cnn.pth") -> None:
+        self._weights_subpath = weights_subpath
+        self.commands: list[list[str]] = []
+
+    def run(self, command: list[str], cwd: Path | None = None) -> CommandResult:
+        self.commands.append(list(command))
+        output_index = command.index("-p") + 1
+        target_dir = Path(command[output_index])
+        artifact = target_dir / self._weights_subpath
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_bytes(b"mock-weights")
+        return CommandResult(returncode=0, stdout="downloaded", stderr="")
+
+
+class _StubReloadableDetector:
+    def __init__(self) -> None:
+        self.reloaded_paths: list[Path] = []
+
+    def reload_weights(self, weights_path: str | Path) -> None:
+        self.reloaded_paths.append(Path(weights_path))
+
+
+def _make_sample_pipeline_result(
+    detections: list[RecognizedText] | None = None,
+) -> PipelineResult:
+    image = np.full((120, 240, 3), 235, dtype=np.uint8)
+    cv2.putText(
+        image,
+        "HCM-UTE",
+        (24, 65),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (20, 20, 20),
+        2,
+    )
+    resolved_detections = (
+        detections
+        if detections is not None
+        else [
+            RecognizedText(
+                box=BoundingBox(x_min=20, y_min=35, x_max=160, y_max=75),
+                text="HCM-UTE",
+                confidence=0.92,
+            ),
+            RecognizedText(
+                box=BoundingBox(x_min=170, y_min=80, x_max=220, y_max=110),
+                text="LOW",
+                confidence=0.25,
+            ),
+        ]
+    )
+    return PipelineResult(
+        source_image=image,
+        preprocessed_image=image,
+        detections=resolved_detections,
+        artifacts=[],
+        elapsed_ms=12.5,
+    )
+
+
+class FeedbackDatasetStoreTests(unittest.TestCase):
+    def test_save_pipeline_result_round_trips_with_icdar_loader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = FeedbackDatasetStore(Path(tmp_dir) / "feedback_dataset")
+            result = _make_sample_pipeline_result()
+
+            record = store.save_pipeline_result(
+                result=result,
+                min_confidence=0.5,
+                sample_id="receipt_01",
+            )
+
+            self.assertEqual(record.sample_id, "receipt_01")
+            self.assertEqual(record.annotation_count, 1)
+            self.assertEqual(record.total_samples, 1)
+            self.assertEqual(record.pending_samples, 1)
+            self.assertTrue(record.image_path.is_file())
+            self.assertTrue(record.gt_path.is_file())
+
+            loaded = ICDAR2015DatasetLoader().load_from_root(
+                store.dataset_dir, split="train", source="feedback"
+            )
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(len(loaded[0].annotations), 1)
+            ann = loaded[0].annotations[0]
+            self.assertEqual(ann.transcription, "HCM-UTE")
+            self.assertTrue(ann.legible)
+            self.assertEqual(ann.box.as_xyxy(), (20, 35, 160, 75))
+
+    def test_save_verified_sample_rejects_empty_filtered_detections(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = FeedbackDatasetStore(Path(tmp_dir) / "feedback_dataset")
+            result = _make_sample_pipeline_result()
+            with self.assertRaises(ValueError):
+                store.save_pipeline_result(result=result, min_confidence=0.99)
+
+    def test_ensure_kaggle_metadata_writes_valid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = FeedbackDatasetStore(Path(tmp_dir) / "feedback_dataset")
+            metadata_path = store.ensure_kaggle_metadata(
+                dataset_slug="tien/ocr-feedback-dataset",
+                title="OCR Feedback",
+            )
+            payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["id"], "tien/ocr-feedback-dataset")
+            self.assertEqual(payload["title"], "OCR Feedback")
+
+
+class FeedbackRetrainWorkflowTests(unittest.TestCase):
+    def test_one_click_workflow_batches_then_pushes_and_triggers_training(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            kernel_dir = root / "kernel"
+            kernel_dir.mkdir()
+            (kernel_dir / "kernel-metadata.json").write_text("{}", encoding="utf-8")
+
+            runner = _FakeCommandRunner(
+                [
+                    CommandResult(returncode=1, stdout="", stderr="409 already exists"),
+                    CommandResult(returncode=0, stdout="version created", stderr=""),
+                    CommandResult(returncode=0, stdout="kernel pushed", stderr=""),
+                    CommandResult(returncode=0, stdout="version 2 created", stderr=""),
+                    CommandResult(returncode=0, stdout="kernel pushed 2", stderr=""),
+                ]
+            )
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback_dataset",
+                dataset_slug="tien/ocr-feedback-dataset",
+                kernel_slug="tien/text-cnn-train",
+                kernel_dir=kernel_dir,
+                min_confidence=0.5,
+                batch_sync_threshold=2,
+                auto_push_dataset=True,
+                auto_trigger_training=True,
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=runner),
+            )
+            sample = _make_sample_pipeline_result()
+
+            first = workflow.save_and_process(sample, sample_id="sample_1")
+            self.assertFalse(first.dataset_pushed)
+            self.assertFalse(first.training_triggered)
+            self.assertEqual(first.pending_samples, 1)
+            self.assertEqual(len(runner.commands), 0)
+
+            second = workflow.save_and_process(sample, sample_id="sample_2")
+            self.assertTrue(second.dataset_pushed)
+            self.assertTrue(second.training_triggered)
+            self.assertEqual(second.synced_sample_count, 2)
+            self.assertEqual(second.pending_samples, 0)
+            self.assertEqual(runner.commands[0][:3], ["kaggle", "datasets", "create"])
+            self.assertEqual(runner.commands[1][:3], ["kaggle", "datasets", "version"])
+            self.assertEqual(runner.commands[2][:3], ["kaggle", "kernels", "push"])
+            kernel_meta = json.loads(
+                (kernel_dir / "kernel-metadata.json").read_text(encoding="utf-8")
+            )
+            self.assertIn(
+                "tien/ocr-feedback-dataset", kernel_meta.get("dataset_sources", [])
+            )
+
+            third = workflow.save_and_process(
+                sample, sample_id="sample_3", force_sync=True
+            )
+            self.assertTrue(third.dataset_pushed)
+            self.assertTrue(third.training_triggered)
+            self.assertEqual(runner.commands[3][:3], ["kaggle", "datasets", "version"])
+            self.assertEqual(runner.commands[4][:3], ["kaggle", "kernels", "push"])
+
+    def test_one_click_workflow_preserves_local_sample_when_push_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            runner = _FakeCommandRunner(
+                [CommandResult(returncode=1, stdout="", stderr="Unauthorized")]
+            )
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback_dataset",
+                dataset_slug="tien/ocr-feedback-dataset",
+                batch_sync_threshold=1,
+                auto_push_dataset=True,
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=runner),
+            )
+
+            outcome = workflow.save_and_process(
+                _make_sample_pipeline_result(), sample_id="offline_1"
+            )
+            self.assertFalse(outcome.dataset_pushed)
+            self.assertEqual(outcome.pending_samples, 1)
+            self.assertTrue(outcome.record.image_path.is_file())
+            self.assertIsNotNone(outcome.push_result)
+
+    def test_pull_and_reload_weights_updates_detector(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            runner = _PullWeightsCommandRunner("outputs/best_text_cnn.pth")
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback_dataset",
+                kernel_slug="tien/text-cnn-train",
+                weights_output_dir=root / "pulled",
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=runner),
+            )
+            detector = _StubReloadableDetector()
+
+            result = workflow.pull_and_reload_weights(detector=detector)
+            self.assertTrue(result.succeeded)
+            self.assertEqual(result.action, "pull_and_reload")
+            self.assertIsNotNone(result.artifact_path)
+            self.assertEqual(len(detector.reloaded_paths), 1)
+            self.assertEqual(detector.reloaded_paths[0].name, "best_text_cnn.pth")
+
+    def test_train_only_feedback_dataset_does_not_leak_into_val_or_test(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            base_root = root / "base"
+            feedback_root = root / "feedback"
+            base_store = FeedbackDatasetStore(base_root)
+            feedback_store = FeedbackDatasetStore(feedback_root)
+            sample = _make_sample_pipeline_result()
+
+            for idx in range(10):
+                base_store.save_pipeline_result(
+                    sample, min_confidence=0.5, sample_id=f"base_{idx:02d}"
+                )
+            for idx in range(4):
+                feedback_store.save_pipeline_result(
+                    sample, min_confidence=0.5, sample_id=f"fb_{idx:02d}"
+                )
+
+            base_only_cfg = {
+                "datasets": [
+                    {"name": "base", "format": "icdar", "root": str(base_root)}
+                ],
+                "dataset": {
+                    "train_ratio": 0.6,
+                    "val_ratio": 0.2,
+                    "test_ratio": 0.2,
+                    "seed": 42,
+                },
+            }
+            with_feedback_cfg = {
+                "datasets": [
+                    {"name": "base", "format": "icdar", "root": str(base_root)},
+                    {
+                        "name": "feedback",
+                        "format": "icdar",
+                        "root": str(feedback_root),
+                        "train_only": True,
+                    },
+                ],
+                "dataset": {
+                    "train_ratio": 0.6,
+                    "val_ratio": 0.2,
+                    "test_ratio": 0.2,
+                    "seed": 42,
+                },
+            }
+
+            base_train, base_val, base_test = load_dataset_splits_from_config(
+                base_only_cfg
+            )
+            fb_train, fb_val, fb_test = load_dataset_splits_from_config(
+                with_feedback_cfg
+            )
+
+            self.assertEqual(
+                [item.image_path.name for item in base_val],
+                [item.image_path.name for item in fb_val],
+            )
+            self.assertEqual(
+                [item.image_path.name for item in base_test],
+                [item.image_path.name for item in fb_test],
+            )
+            self.assertEqual(len(fb_train), len(base_train) + 4)
+            self.assertTrue(all(item.split == "train" for item in fb_train))
+
+    def test_cli_status_returns_zero(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        exit_code = main(
+            [
+                "status",
+                "--base-config",
+                str(repo_root / "configs" / "default.yaml"),
+                "--override-config",
+                str(repo_root / "configs" / "kaggle.yaml"),
+            ]
+        )
+        self.assertEqual(exit_code, 0)
+
+
+@unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
+class HybridDetectorReloadTests(unittest.TestCase):
+    def test_reload_weights_updates_model_parameters(self) -> None:
+        import torch
+
+        from src.detection.text_region_cnn import HybridCNNTextDetector, TextRegionCNN
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            weights_path = Path(tmp_dir) / "best_text_cnn.pth"
+            source_model = TextRegionCNN(input_size=(32, 64))
+            with torch.no_grad():
+                for param in source_model.parameters():
+                    param.fill_(0.125)
+            torch.save({"model_state_dict": source_model.state_dict()}, weights_path)
+
+            detector = HybridCNNTextDetector(patch_size=(32, 64), device="cpu")
+            detector.reload_weights(weights_path)
+
+            first_param = next(detector._model.parameters())
+            self.assertTrue(
+                torch.allclose(first_param, torch.full_like(first_param, 0.125))
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -87,7 +87,7 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(merged["preprocessing"]["clahe_clip_limit"], 2.0)
         self.assertEqual(merged["training"]["epochs"], 5)
         self.assertEqual(merged["training"]["patch_size"], [32, 64])
-        self.assertEqual(len(merged["datasets"]), 3)
+        self.assertEqual(len(merged["datasets"]), 4)
 
         training_cfg = TrainingConfig.from_config_dict(merged)
         self.assertEqual(training_cfg.epochs, 5)
