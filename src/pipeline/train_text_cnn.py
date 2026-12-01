@@ -1,7 +1,7 @@
 import argparse
 import csv
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -502,26 +502,43 @@ def load_dataset_splits_from_config(
 ) -> tuple[list[DatasetSample], list[DatasetSample], list[DatasetSample]]:
     loader = ICDAR2015DatasetLoader()
     raw_sources = config.get("datasets", [])
-    sources = [
-        (str(entry["name"]), Path(entry["root"]))
-        for entry in raw_sources
-        if Path(entry["root"]).exists()
-    ]
-    if not sources:
+    split_sources: list[tuple[str, Path]] = []
+    train_only_sources: list[tuple[str, Path]] = []
+    for entry in raw_sources:
+        root_path = Path(entry["root"])
+        if not root_path.exists():
+            continue
+        source_pair = (str(entry["name"]), root_path)
+        if bool(entry.get("train_only", False)):
+            train_only_sources.append(source_pair)
+        else:
+            split_sources.append(source_pair)
+
+    if not split_sources and not train_only_sources:
         raise FileNotFoundError("No configured dataset directories exist on disk")
 
-    samples = loader.load_multiple(sources)
-    dataset_cfg = config.get("dataset", {})
-    assigned = loader.split_samples(
-        samples,
-        train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
-        val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
-        test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
-        seed=int(dataset_cfg.get("seed", 42)),
-    )
-    train_samples = [item for item in assigned if item.split == "train"]
-    val_samples = [item for item in assigned if item.split == "val"]
-    test_samples = [item for item in assigned if item.split == "test"]
+    train_samples: list[DatasetSample] = []
+    val_samples: list[DatasetSample] = []
+    test_samples: list[DatasetSample] = []
+
+    if split_sources:
+        samples = loader.load_multiple(split_sources)
+        dataset_cfg = config.get("dataset", {})
+        assigned = loader.split_samples(
+            samples,
+            train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
+            val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
+            test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
+            seed=int(dataset_cfg.get("seed", 42)),
+        )
+        train_samples = [item for item in assigned if item.split == "train"]
+        val_samples = [item for item in assigned if item.split == "val"]
+        test_samples = [item for item in assigned if item.split == "test"]
+
+    if train_only_sources:
+        extra_samples = loader.load_multiple(train_only_sources, split="train")
+        train_samples.extend(replace(item, split="train") for item in extra_samples)
+
     return train_samples, val_samples, test_samples
 
 

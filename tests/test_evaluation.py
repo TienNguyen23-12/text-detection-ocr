@@ -1,0 +1,209 @@
+import csv
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from src.core.interfaces import BaseTextDetector, BaseTextRecognizer
+from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
+from src.evaluation.benchmark import (
+    BenchmarkRunner,
+    build_default_benchmark_pipelines,
+)
+from src.evaluation.dataset import DatasetSample, TextAnnotation
+from src.evaluation.metrics import (
+    OCREvaluator,
+    compute_box_iou,
+    compute_cer,
+    compute_wer,
+    levenshtein_distance,
+)
+from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
+
+
+class _StubDetector(BaseTextDetector):
+    def __init__(self, detector_name: str, boxes: list[BoundingBox]) -> None:
+        self._name = detector_name
+        self._boxes = boxes
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def detect(self, image: np.ndarray) -> list[BoundingBox]:
+        return list(self._boxes)
+
+
+class _StubRecognizer(BaseTextRecognizer):
+    def __init__(self, mapping: dict[int, tuple[str, float]]) -> None:
+        self._mapping = mapping
+        self._calls = 0
+
+    @property
+    def name(self) -> str:
+        return "stub_ocr"
+
+    def recognize(self, roi_image: np.ndarray) -> tuple[str, float]:
+        result = self._mapping.get(self._calls, ("", 0.0))
+        self._calls += 1
+        return result
+
+
+def _make_sample(
+    root: Path, stem: str, annotations: list[TextAnnotation]
+) -> DatasetSample:
+    image = np.full((120, 240, 3), 240, dtype=np.uint8)
+    for ann in annotations:
+        cv2.rectangle(
+            image,
+            (ann.box.x_min, ann.box.y_min),
+            (ann.box.x_max, ann.box.y_max),
+            (20, 20, 20),
+            2,
+        )
+    image_path = root / f"{stem}.png"
+    cv2.imwrite(str(image_path), image)
+    return DatasetSample(
+        image_path=image_path,
+        gt_path=None,
+        split="test",
+        width=240,
+        height=120,
+        extension=".png",
+        annotations=annotations,
+        source="icdar2015",
+    )
+
+
+class OCREvaluatorTests(unittest.TestCase):
+    def test_edit_distance_cer_and_wer_calculations(self) -> None:
+        self.assertEqual(levenshtein_distance("kitten", "sitting"), 3)
+        self.assertAlmostEqual(compute_cer("HELLO", "hello"), 0.0, places=5)
+        self.assertAlmostEqual(compute_cer("helo", "hello"), 0.2, places=5)
+        self.assertAlmostEqual(
+            compute_wer("good morning", "good evening"), 0.5, places=5
+        )
+        self.assertAlmostEqual(compute_cer("", ""), 0.0, places=5)
+        self.assertAlmostEqual(compute_wer("extra", ""), 1.0, places=5)
+
+    def test_evaluate_perfect_predictions_returns_unit_scores(self) -> None:
+        evaluator = OCREvaluator(iou_threshold=0.5)
+        box = BoundingBox(x_min=10, y_min=10, x_max=80, y_max=40, confidence=0.95)
+        gt = [[RecognizedText(box=box, text="HCMUTE", confidence=1.0)]]
+        pred = [[RecognizedText(box=box, text="hcmute", confidence=0.95)]]
+
+        metrics = evaluator.evaluate(pred, gt, latencies_ms=[20.0])
+
+        self.assertIsInstance(metrics, EvaluationMetrics)
+        self.assertAlmostEqual(metrics.precision, 1.0, places=5)
+        self.assertAlmostEqual(metrics.recall, 1.0, places=5)
+        self.assertAlmostEqual(metrics.f1_score, 1.0, places=5)
+        self.assertAlmostEqual(metrics.mean_iou, 1.0, places=5)
+        self.assertAlmostEqual(metrics.mean_average_precision, 1.0, places=5)
+        self.assertAlmostEqual(metrics.word_accuracy, 1.0, places=5)
+        self.assertAlmostEqual(metrics.character_error_rate, 0.0, places=5)
+        self.assertAlmostEqual(metrics.word_error_rate, 0.0, places=5)
+        self.assertAlmostEqual(metrics.fps, 50.0, places=5)
+
+    def test_evaluate_handles_false_positives_misses_and_illegible_gt(self) -> None:
+        evaluator = OCREvaluator(iou_threshold=0.5, ignore_illegible=True)
+        gt_box_1 = BoundingBox(x_min=10, y_min=10, x_max=60, y_max=40)
+        gt_box_2 = BoundingBox(x_min=80, y_min=10, x_max=140, y_max=40)
+        gt_illegible = BoundingBox(x_min=150, y_min=10, x_max=190, y_max=40)
+        pred_tp = BoundingBox(x_min=12, y_min=10, x_max=60, y_max=40, confidence=0.9)
+        pred_fp = BoundingBox(x_min=10, y_min=70, x_max=60, y_max=100, confidence=0.6)
+
+        gt = [
+            [
+                RecognizedText(box=gt_box_1, text="HELLO", confidence=1.0),
+                RecognizedText(box=gt_box_2, text="WORLD", confidence=1.0),
+                RecognizedText(box=gt_illegible, text="###", confidence=1.0),
+            ]
+        ]
+        pred = [
+            [
+                RecognizedText(box=pred_tp, text="HELO", confidence=0.9),
+                RecognizedText(box=pred_fp, text="NOISE", confidence=0.6),
+            ]
+        ]
+
+        metrics = evaluator.evaluate(pred, gt, latencies_ms=[100.0])
+
+        self.assertAlmostEqual(metrics.precision, 0.5, places=5)
+        self.assertAlmostEqual(metrics.recall, 0.5, places=5)
+        self.assertAlmostEqual(metrics.f1_score, 0.5, places=5)
+        self.assertGreater(metrics.mean_iou, 0.8)
+        self.assertAlmostEqual(metrics.word_accuracy, 0.0, places=5)
+        self.assertAlmostEqual(metrics.character_error_rate, 0.2, places=5)
+        self.assertAlmostEqual(metrics.word_error_rate, 1.0, places=5)
+        self.assertAlmostEqual(compute_box_iou(gt_box_1, pred_fp), 0.0, places=5)
+
+    def test_evaluate_rejects_mismatched_lengths(self) -> None:
+        evaluator = OCREvaluator()
+        with self.assertRaises(ValueError):
+            evaluator.evaluate([], [[]], [])
+
+
+class BenchmarkRunnerTests(unittest.TestCase):
+    def test_benchmark_runner_exports_comparison_csv_and_case_visuals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            box_1 = BoundingBox(x_min=15, y_min=20, x_max=95, y_max=55)
+            box_2 = BoundingBox(x_min=110, y_min=20, x_max=200, y_max=55)
+            samples = [
+                _make_sample(
+                    root,
+                    "sample_good",
+                    [TextAnnotation(box=box_1, transcription="HCMUTE", legible=True)],
+                ),
+                _make_sample(
+                    root,
+                    "sample_hard",
+                    [TextAnnotation(box=box_2, transcription="DIP2026", legible=True)],
+                ),
+            ]
+
+            strong_pipeline = TextDetectionOCRPipeline(
+                preprocessors=[],
+                detector=_StubDetector("strong_det", [box_1]),
+                recognizer=_StubRecognizer({0: ("HCMUTE", 0.96), 1: ("WRONG", 0.55)}),
+            )
+            weak_pipeline = TextDetectionOCRPipeline(
+                preprocessors=[],
+                detector=_StubDetector("weak_det", []),
+                recognizer=_StubRecognizer({}),
+            )
+
+            runner = BenchmarkRunner(evaluator=OCREvaluator(iou_threshold=0.5))
+            output_dir = root / "benchmark_out"
+            results = runner.run_suite(
+                pipelines={
+                    "strong_cfg": strong_pipeline,
+                    "weak_cfg": weak_pipeline,
+                },
+                samples=samples,
+                output_dir=output_dir,
+                num_visual_cases=1,
+            )
+
+            self.assertEqual(len(results), 2)
+            csv_path = output_dir / "benchmark_comparison.csv"
+            self.assertTrue(csv_path.is_file())
+            with csv_path.open("r", encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["config_name"], "strong_cfg")
+            self.assertGreater(float(rows[0]["f1_score"]), float(rows[1]["f1_score"]))
+            visual_files = list((output_dir / "cases").glob("*.png"))
+            self.assertGreaterEqual(len(visual_files), 2)
+
+    def test_build_default_benchmark_pipelines_includes_baseline_and_dip_classical(
+        self,
+    ) -> None:
+        pipelines = build_default_benchmark_pipelines()
+        self.assertIn("1_classical_baseline", pipelines)
+        self.assertIn("2_dip_classical", pipelines)
+        self.assertEqual(len(pipelines), 2)
