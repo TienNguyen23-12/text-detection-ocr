@@ -1,8 +1,12 @@
 import argparse
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,15 +36,38 @@ class WeightReloadableDetector(Protocol):
     def reload_weights(self, weights_path: str | Path) -> None: ...
 
 
+def _parse_dotenv_file(env_path: Path) -> dict[str, str]:
+    if not env_path.is_file():
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, raw_value = line.split("=", maxsplit=1)
+        clean_key = key.strip()
+        if clean_key.startswith("export "):
+            clean_key = clean_key[7:].strip()
+        clean_value = raw_value.strip().strip("'\"")
+        if clean_key:
+            values[clean_key] = clean_value
+    return values
+
+
 class SubprocessCommandRunner:
+    def __init__(self, env_file: Path | None = None) -> None:
+        self._env_file = env_file
+
     def run(self, command: list[str], cwd: Path | None = None) -> CommandResult:
         resolved_command = list(command)
         if resolved_command:
             resolved_command[0] = self._resolve_executable(resolved_command[0])
+        process_env = self._build_environment(cwd)
         try:
             completed = subprocess.run(
                 resolved_command,
                 cwd=str(cwd) if cwd is not None else None,
+                env=process_env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -56,6 +83,25 @@ class SubprocessCommandRunner:
             stdout=completed.stdout,
             stderr=completed.stderr,
         )
+
+    def _build_environment(self, cwd: Path | None) -> dict[str, str]:
+        env = dict(os.environ)
+        candidates: list[Path] = []
+        if self._env_file is not None:
+            candidates.append(self._env_file)
+        else:
+            if cwd is not None:
+                candidates.append(Path(cwd) / ".env")
+            candidates.append(Path.cwd() / ".env")
+            candidates.append(Path(__file__).resolve().parents[2] / ".env")
+        for candidate in candidates:
+            parsed = _parse_dotenv_file(candidate)
+            if not parsed:
+                continue
+            for key, value in parsed.items():
+                env.setdefault(key, value)
+            break
+        return env
 
     def _resolve_executable(self, executable: str) -> str:
         if shutil.which(executable) is not None:
@@ -132,6 +178,27 @@ class SyncActionResult:
     succeeded: bool
     message: str
     artifact_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class KernelStatusResult:
+    status: str
+    raw_status: str
+    succeeded: bool
+    message: str
+    failure_message: str = ""
+
+    @property
+    def is_complete(self) -> bool:
+        return self.status == "complete"
+
+    @property
+    def is_failed(self) -> bool:
+        return self.status in {"error", "cancelled", "cancelacknowledged"}
+
+    @property
+    def is_finished(self) -> bool:
+        return self.is_complete or self.is_failed
 
 
 @dataclass(frozen=True)
@@ -500,6 +567,54 @@ class KaggleSyncClient:
             artifact_path=weights_path,
         )
 
+    def check_training_status(self) -> KernelStatusResult:
+        if not self._config.kernel_slug:
+            return KernelStatusResult(
+                status="unknown",
+                raw_status="",
+                succeeded=False,
+                message="Kaggle kernel_slug is not configured",
+            )
+
+        command = [
+            self._config.kaggle_executable,
+            "kernels",
+            "status",
+            self._config.kernel_slug,
+        ]
+        result = self._runner.run(command)
+        combined = f"{result.stdout}\n{result.stderr}".strip()
+        if result.returncode != 0:
+            return KernelStatusResult(
+                status="unknown",
+                raw_status="",
+                succeeded=False,
+                message=combined or "Kaggle kernel status check failed",
+            )
+
+        status_match = re.search(r'has status\s+"([^"]+)"', combined, re.IGNORECASE)
+        raw_status = status_match.group(1).strip() if status_match else combined
+        normalized = raw_status.rsplit(".", maxsplit=1)[-1].strip().lower()
+        if not normalized:
+            normalized = "unknown"
+
+        failure_match = re.search(
+            r'Failure message:\s*"([^"]*)"', combined, re.IGNORECASE
+        )
+        failure_message = failure_match.group(1).strip() if failure_match else ""
+
+        message = f"Kernel '{self._config.kernel_slug}' status: {normalized}"
+        if failure_message:
+            message = f"{message} ({failure_message})"
+
+        return KernelStatusResult(
+            status=normalized,
+            raw_status=raw_status,
+            succeeded=True,
+            message=message,
+            failure_message=failure_message,
+        )
+
     def _ensure_kernel_dataset_source(
         self,
         metadata_file: Path,
@@ -694,6 +809,75 @@ class FeedbackRetrainWorkflow:
             )
         return pull_result
 
+    def check_training_status(self) -> KernelStatusResult:
+        return self._kaggle_client.check_training_status()
+
+    def flush_pending_on_exit(
+        self,
+        version_message: str | None = None,
+        trigger_training: bool | None = None,
+    ) -> tuple[SyncActionResult, SyncActionResult | None] | None:
+        state = self._store.get_sync_state()
+        if int(state.get("pending_samples", 0)) <= 0:
+            return None
+        if not self._config.dataset_slug:
+            return None
+        return self.sync_pending_dataset(
+            version_message=version_message,
+            trigger_training=trigger_training,
+        )
+
+    def wait_and_pull_weights(
+        self,
+        detector: WeightReloadableDetector | None = None,
+        output_dir: Path | None = None,
+        poll_interval_seconds: float = 30.0,
+        timeout_seconds: float = 1800.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        on_status: Callable[[KernelStatusResult], None] | None = None,
+    ) -> SyncActionResult:
+        if poll_interval_seconds < 0.0:
+            raise ValueError("poll_interval_seconds must be >= 0")
+        if timeout_seconds < 0.0:
+            raise ValueError("timeout_seconds must be >= 0")
+
+        elapsed = 0.0
+        while True:
+            status_result = self.check_training_status()
+            if on_status is not None:
+                on_status(status_result)
+            if not status_result.succeeded:
+                return SyncActionResult(
+                    action="wait_and_pull",
+                    succeeded=False,
+                    message=status_result.message,
+                )
+            if status_result.is_complete:
+                return self.pull_and_reload_weights(
+                    detector=detector,
+                    output_dir=output_dir,
+                )
+            if status_result.is_failed:
+                return SyncActionResult(
+                    action="wait_and_pull",
+                    succeeded=False,
+                    message=status_result.message,
+                )
+            if elapsed >= timeout_seconds:
+                return SyncActionResult(
+                    action="wait_and_pull",
+                    succeeded=False,
+                    message=(
+                        f"Timed out after {timeout_seconds:.0f}s waiting for "
+                        f"'{self._config.kernel_slug}' "
+                        f"(last status: {status_result.status})"
+                    ),
+                )
+            sleep_step = min(poll_interval_seconds, max(0.0, timeout_seconds - elapsed))
+            if sleep_step > 0.0:
+                sleep_fn(sleep_step)
+            elapsed += max(sleep_step, poll_interval_seconds, 1.0)
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -701,7 +885,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "action",
-        choices=["status", "push", "train", "pull"],
+        choices=["status", "push", "train", "kernel-status", "wait-pull", "pull"],
     )
     parser.add_argument(
         "--base-config", type=Path, default=Path("configs/default.yaml")
@@ -714,6 +898,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kernel-dir", type=Path, default=None)
     parser.add_argument("--message", type=str, default=None)
     parser.add_argument("--trigger-train", action="store_true")
+    parser.add_argument("--poll-interval", type=float, default=30.0)
+    parser.add_argument("--timeout", type=float, default=1800.0)
     return parser
 
 
@@ -767,6 +953,20 @@ def main(argv: list[str] | None = None) -> int:
         train_res = KaggleSyncClient(sync_config).trigger_training()
         print(train_res.message)
         return 0 if train_res.succeeded else 1
+
+    if args.action == "kernel-status":
+        status_res = workflow.check_training_status()
+        print(status_res.message)
+        return 0 if status_res.succeeded else 1
+
+    if args.action == "wait-pull":
+        wait_res = workflow.wait_and_pull_weights(
+            poll_interval_seconds=args.poll_interval,
+            timeout_seconds=args.timeout,
+            on_status=lambda item: print(item.message, flush=True),
+        )
+        print(wait_res.message)
+        return 0 if wait_res.succeeded else 1
 
     pull_res = workflow.pull_and_reload_weights()
     print(pull_res.message)

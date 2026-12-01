@@ -15,6 +15,7 @@ from src.pipeline.feedback_sync import (
     FeedbackRetrainWorkflow,
     KaggleSyncClient,
     KaggleSyncConfig,
+    SubprocessCommandRunner,
     main,
 )
 from src.pipeline.train_text_cnn import load_dataset_splits_from_config
@@ -329,6 +330,230 @@ class FeedbackRetrainWorkflowTests(unittest.TestCase):
             ]
         )
         self.assertEqual(exit_code, 0)
+
+    def test_subprocess_runner_loads_kaggle_token_from_dotenv(self) -> None:
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env_path = Path(tmp_dir) / ".env"
+            env_path.write_text(
+                "KAGGLE_API_TOKEN=KGAT_test_token_123\n",
+                encoding="utf-8",
+            )
+            runner = SubprocessCommandRunner(env_file=env_path)
+            result = runner.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; print(os.environ.get('KAGGLE_API_TOKEN', ''))",
+                ]
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout.strip(), "KGAT_test_token_123")
+
+    def test_check_training_status_parses_running_and_failure_statuses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            runner = _FakeCommandRunner(
+                [
+                    CommandResult(
+                        returncode=0,
+                        stdout=(
+                            "tiennguyen2312/xlas-hcm-ute has status "
+                            '"KernelWorkerStatus.RUNNING"'
+                        ),
+                        stderr="",
+                    ),
+                    CommandResult(
+                        returncode=0,
+                        stdout=(
+                            "tiennguyen2312/xlas-hcm-ute has status "
+                            '"KernelWorkerStatus.ERROR"\n'
+                            'Failure message: "Out of memory"'
+                        ),
+                        stderr="",
+                    ),
+                ]
+            )
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback_dataset",
+                kernel_slug="tiennguyen2312/xlas-hcm-ute",
+            )
+            client = KaggleSyncClient(config=config, runner=runner)
+
+            running = client.check_training_status()
+            self.assertTrue(running.succeeded)
+            self.assertEqual(running.status, "running")
+            self.assertFalse(running.is_finished)
+
+            failed = client.check_training_status()
+            self.assertTrue(failed.succeeded)
+            self.assertEqual(failed.status, "error")
+            self.assertTrue(failed.is_failed)
+            self.assertEqual(failed.failure_message, "Out of memory")
+
+    def test_wait_and_pull_weights_polls_until_complete_and_reloads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            weights_target = root / "pulled"
+            observed_statuses: list[str] = []
+            sleep_calls: list[float] = []
+
+            class _PollingRunner:
+                def __init__(self) -> None:
+                    self._poll_count = 0
+
+                def run(
+                    self, command: list[str], cwd: Path | None = None
+                ) -> CommandResult:
+                    if command[1:3] == ["kernels", "status"]:
+                        self._poll_count += 1
+                        if self._poll_count == 1:
+                            return CommandResult(
+                                returncode=0,
+                                stdout=(
+                                    "tiennguyen2312/xlas-hcm-ute has status "
+                                    '"KernelWorkerStatus.QUEUED"'
+                                ),
+                                stderr="",
+                            )
+                        if self._poll_count == 2:
+                            return CommandResult(
+                                returncode=0,
+                                stdout=(
+                                    "tiennguyen2312/xlas-hcm-ute has status "
+                                    '"KernelWorkerStatus.RUNNING"'
+                                ),
+                                stderr="",
+                            )
+                        return CommandResult(
+                            returncode=0,
+                            stdout=(
+                                "tiennguyen2312/xlas-hcm-ute has status "
+                                '"KernelWorkerStatus.COMPLETE"'
+                            ),
+                            stderr="",
+                        )
+                    artifact = weights_target / "outputs" / "best_text_cnn.pth"
+                    artifact.parent.mkdir(parents=True, exist_ok=True)
+                    artifact.write_bytes(b"new-weights")
+                    return CommandResult(returncode=0, stdout="ok", stderr="")
+
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback_dataset",
+                kernel_slug="tiennguyen2312/xlas-hcm-ute",
+                weights_output_dir=weights_target,
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=_PollingRunner()),
+            )
+            detector = _StubReloadableDetector()
+
+            result = workflow.wait_and_pull_weights(
+                detector=detector,
+                poll_interval_seconds=10.0,
+                timeout_seconds=60.0,
+                sleep_fn=sleep_calls.append,
+                on_status=lambda status_item: observed_statuses.append(
+                    status_item.status
+                ),
+            )
+
+            self.assertTrue(result.succeeded)
+            self.assertEqual(result.action, "pull_and_reload")
+            self.assertEqual(observed_statuses, ["queued", "running", "complete"])
+            self.assertEqual(sleep_calls, [10.0, 10.0])
+            self.assertEqual(len(detector.reloaded_paths), 1)
+
+    def test_wait_and_pull_weights_stops_on_error_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            error_runner = _FakeCommandRunner(
+                [
+                    CommandResult(
+                        returncode=0,
+                        stdout=(
+                            "tiennguyen2312/xlas-hcm-ute has status "
+                            '"KernelWorkerStatus.ERROR"\n'
+                            'Failure message: "Crash"'
+                        ),
+                        stderr="",
+                    )
+                ]
+            )
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback_dataset",
+                kernel_slug="tiennguyen2312/xlas-hcm-ute",
+            )
+            error_workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=error_runner),
+            )
+            error_res = error_workflow.wait_and_pull_weights(
+                poll_interval_seconds=5.0,
+                timeout_seconds=30.0,
+                sleep_fn=lambda _: None,
+            )
+            self.assertFalse(error_res.succeeded)
+            self.assertIn("error", error_res.message)
+
+            timeout_runner = _FakeCommandRunner(
+                [
+                    CommandResult(
+                        returncode=0,
+                        stdout=(
+                            "tiennguyen2312/xlas-hcm-ute has status "
+                            '"KernelWorkerStatus.RUNNING"'
+                        ),
+                        stderr="",
+                    )
+                    for _ in range(3)
+                ]
+            )
+            timeout_workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=timeout_runner),
+            )
+            timeout_res = timeout_workflow.wait_and_pull_weights(
+                poll_interval_seconds=10.0,
+                timeout_seconds=10.0,
+                sleep_fn=lambda _: None,
+            )
+            self.assertFalse(timeout_res.succeeded)
+            self.assertIn("Timed out", timeout_res.message)
+
+    def test_flush_pending_on_exit_skips_empty_and_pushes_remainder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            runner = _FakeCommandRunner(
+                [
+                    CommandResult(returncode=0, stdout="created", stderr=""),
+                ]
+            )
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback_dataset",
+                dataset_slug="tiennguyen2312/ocr-feedback-dataset",
+                batch_sync_threshold=10,
+                auto_push_dataset=True,
+                auto_trigger_training=False,
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=runner),
+            )
+
+            self.assertIsNone(workflow.flush_pending_on_exit())
+            workflow.save_and_process(_make_sample_pipeline_result(), sample_id="rem_1")
+            self.assertEqual(len(runner.commands), 0)
+
+            flushed = workflow.flush_pending_on_exit()
+            self.assertIsNotNone(flushed)
+            assert flushed is not None
+            push_res, train_res = flushed
+            self.assertTrue(push_res.succeeded)
+            self.assertIsNone(train_res)
+            self.assertEqual(workflow.store.get_sync_state()["pending_samples"], 0)
 
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
