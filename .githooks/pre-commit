@@ -1,0 +1,70 @@
+#!/bin/sh
+set -e
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if [ -x ".venv/Scripts/python.exe" ]; then
+    PYTHON=".venv/Scripts/python.exe"
+    RUFF=".venv/Scripts/ruff.exe"
+elif [ -x ".venv/bin/python" ]; then
+    PYTHON=".venv/bin/python"
+    RUFF=".venv/bin/ruff"
+else
+    echo "[pre-commit] Virtualenv .venv not found. Run: python -m venv .venv && pip install -r requirements.txt && pip install --group dev"
+    exit 1
+fi
+
+if [ ! -x "$RUFF" ]; then
+    echo "[pre-commit] ruff not found in .venv. Run: pip install --group dev"
+    exit 1
+fi
+
+echo "[pre-commit] Checking Python syntax..."
+"$PYTHON" -m compileall -q src tests
+
+echo "[pre-commit] Running ruff check..."
+"$RUFF" check .
+
+echo "[pre-commit] Running ruff format --check..."
+if ! "$RUFF" format --check .; then
+    echo "[pre-commit] Formatting check failed. Fix with: $RUFF format ."
+    exit 1
+fi
+
+echo "[pre-commit] Checking zero-comment and docstring rule..."
+"$PYTHON" - <<'EOF'
+import ast
+import pathlib
+import sys
+import tokenize
+
+issues = []
+for root in ("src", "tests"):
+    for path in sorted(pathlib.Path(root).rglob("*.py")):
+        with path.open(encoding="utf-8") as handle:
+            for token in tokenize.generate_tokens(handle.readline):
+                if token.type == tokenize.COMMENT:
+                    issues.append(f"COMMENT {path}:{token.start[0]}")
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if ast.get_docstring(node) is not None:
+                    issues.append(f"DOCSTRING {path}:{getattr(node, 'lineno', 1)}")
+
+if issues:
+    print("\n".join(issues))
+    sys.exit(1)
+print("Zero-comment check passed.")
+EOF
+
+echo "[pre-commit] Validating YAML files..."
+"$PYTHON" - <<'EOF'
+import pathlib
+import yaml
+
+for pattern in ("configs/*.yaml", ".github/workflows/*.yml"):
+    for path in sorted(pathlib.Path(".").glob(pattern)):
+        yaml.safe_load(path.read_text(encoding="utf-8"))
+        print(f"OK: {path}")
+EOF

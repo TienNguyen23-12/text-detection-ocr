@@ -154,11 +154,19 @@ def draw_ocr_overlay(
         box = item.box
         if box.polygon:
             points = np.array(box.polygon, dtype=np.int32).reshape((-1, 1, 2))
-            cv2.polylines(canvas, [points], isClosed=True, color=(0, 255, 0), thickness=2)
+            cv2.polylines(
+                canvas, [points], isClosed=True, color=(0, 255, 0), thickness=2
+            )
         else:
-            cv2.rectangle(canvas, (box.x_min, box.y_min), (box.x_max, box.y_max), (0, 255, 0), 2)
+            cv2.rectangle(
+                canvas, (box.x_min, box.y_min), (box.x_max, box.y_max), (0, 255, 0), 2
+            )
 
-        label = f"{item.text} ({item.confidence:.2f})" if item.text else f"{item.confidence:.2f}"
+        label = (
+            f"{item.text} ({item.confidence:.2f})"
+            if item.text
+            else f"{item.confidence:.2f}"
+        )
         text_y = max(14, box.y_min - 6)
         cv2.putText(
             canvas,

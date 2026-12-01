@@ -22,10 +22,20 @@ HAS_MATPLOTLIB = importlib.util.find_spec("matplotlib") is not None
 class DIPStepVisualizerTests(unittest.TestCase):
     def _build_synthetic_document(self) -> np.ndarray:
         canvas = np.full((96, 180, 3), 235, dtype=np.uint8)
-        cv2.putText(canvas, "HCMUTE OCR", (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (25, 40, 120), 2)
+        cv2.putText(
+            canvas,
+            "HCMUTE OCR",
+            (12, 58),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (25, 40, 120),
+            2,
+        )
         return canvas
 
-    def test_collect_step_artifacts_independent_and_sequential_preserve_uint8(self) -> None:
+    def test_collect_step_artifacts_independent_and_sequential_preserve_uint8(
+        self,
+    ) -> None:
         visualizer = DIPStepVisualizer()
         color_doc = self._build_synthetic_document()
 
@@ -38,9 +48,13 @@ class DIPStepVisualizerTests(unittest.TestCase):
             self.assertEqual(artifact.image.dtype, np.uint8)
             self.assertEqual(artifact.image.shape[:2], color_doc.shape[:2])
 
-        morph_artifact = next(item for item in independent if item.stage_name == "morph_close")
+        morph_artifact = next(
+            item for item in independent if item.stage_name == "morph_close"
+        )
         self.assertEqual(morph_artifact.image.ndim, 2)
-        self.assertTrue(set(np.unique(morph_artifact.image).tolist()).issubset({0, 255}))
+        self.assertTrue(
+            set(np.unique(morph_artifact.image).tolist()).issubset({0, 255})
+        )
 
         custom_steps = [
             GaussianDenoisePreprocessor(sigma=1.0),
@@ -75,7 +89,9 @@ class DIPStepVisualizerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             visualizer.save_dataset_distribution([], Path("unused"), dpi=0)
 
-    def test_standardize_samples_transposes_exif_and_resizes_oversized_images(self) -> None:
+    def test_standardize_samples_transposes_exif_and_resizes_oversized_images(
+        self,
+    ) -> None:
         visualizer = DIPStepVisualizer()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -91,8 +107,12 @@ class DIPStepVisualizerTests(unittest.TestCase):
             small_img = Image.new("RGB", (400, 300), color=(100, 120, 140))
             small_img.save(raw_dir / "receipt.png")
 
-            saved = visualizer.standardize_samples(raw_dir=raw_dir, output_dir=out_dir, max_side=1280)
-            self.assertEqual([path.name for path in saved], ["sample_01.jpg", "sample_02.jpg"])
+            saved = visualizer.standardize_samples(
+                raw_dir=raw_dir, output_dir=out_dir, max_side=1280
+            )
+            self.assertEqual(
+                [path.name for path in saved], ["sample_01.jpg", "sample_02.jpg"]
+            )
 
             with Image.open(saved[0]) as first_out:
                 self.assertEqual(first_out.size, (640, 1280))
@@ -100,7 +120,9 @@ class DIPStepVisualizerTests(unittest.TestCase):
                 self.assertEqual(second_out.size, (400, 300))
 
     @unittest.skipUnless(HAS_MATPLOTLIB, "matplotlib is not installed")
-    def test_save_preprocessing_grid_and_he_vs_clahe_create_non_empty_pngs(self) -> None:
+    def test_save_preprocessing_grid_and_he_vs_clahe_create_non_empty_pngs(
+        self,
+    ) -> None:
         visualizer = DIPStepVisualizer()
         doc = self._build_synthetic_document()
         with tempfile.TemporaryDirectory() as tmp:
@@ -126,7 +148,9 @@ class DIPStepVisualizerTests(unittest.TestCase):
                     self.assertGreater(rendered.height, 0)
 
     @unittest.skipUnless(HAS_MATPLOTLIB, "matplotlib is not installed")
-    def test_save_dataset_distribution_handles_populated_and_empty_samples(self) -> None:
+    def test_save_dataset_distribution_handles_populated_and_empty_samples(
+        self,
+    ) -> None:
         visualizer = DIPStepVisualizer()
         samples = [
             DatasetSample(

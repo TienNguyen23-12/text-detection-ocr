@@ -39,7 +39,9 @@ class DeskewPreprocessor(BasePreprocessor):
         if float(np.ptp(gray)) < 1e-6:
             return 0.0
 
-        flag = cv2.THRESH_BINARY_INV if float(np.mean(gray)) > 127.0 else cv2.THRESH_BINARY
+        flag = (
+            cv2.THRESH_BINARY_INV if float(np.mean(gray)) > 127.0 else cv2.THRESH_BINARY
+        )
         _, binary = cv2.threshold(gray, 0, 255, flag | cv2.THRESH_OTSU)
         coords = cv2.findNonZero(binary)
         if coords is None or len(coords) < 10:

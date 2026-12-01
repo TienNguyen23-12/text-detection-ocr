@@ -40,7 +40,9 @@ class DenoiseTests(unittest.TestCase):
         self.assertEqual(int(output[5, 5]), 120)
         self.assertEqual(int(output[15, 20]), 120)
 
-    def test_gaussian_denoise_follows_six_sigma_rule_and_preserves_color_shape(self) -> None:
+    def test_gaussian_denoise_follows_six_sigma_rule_and_preserves_color_shape(
+        self,
+    ) -> None:
         bgr = np.full((24, 24, 3), 100, dtype=np.uint8)
         bgr[:, 12:, 2] = 200
         denoiser = GaussianDenoisePreprocessor(sigma=1.0)
@@ -60,7 +62,9 @@ class DenoiseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             AdaptiveMedianDenoisePreprocessor(max_kernel_size=6)
 
-    def test_adaptive_median_removes_impulses_and_preserves_uncorrupted_pixels(self) -> None:
+    def test_adaptive_median_removes_impulses_and_preserves_uncorrupted_pixels(
+        self,
+    ) -> None:
         clean = np.tile(np.linspace(80, 180, 32, dtype=np.uint8), (32, 1))
         noisy = clean.copy()
         noisy[5:7, 5:7] = 255
@@ -77,7 +81,9 @@ class DenoiseTests(unittest.TestCase):
 
 
 class ContrastTests(unittest.TestCase):
-    def test_histogram_equalization_and_clahe_expand_low_contrast_dynamic_range(self) -> None:
+    def test_histogram_equalization_and_clahe_expand_low_contrast_dynamic_range(
+        self,
+    ) -> None:
         low_contrast = np.zeros((40, 40, 3), dtype=np.uint8)
         low_contrast[:, :] = (90, 90, 90)
         low_contrast[10:30, 10:30] = (105, 105, 105)
@@ -86,14 +92,20 @@ class ContrastTests(unittest.TestCase):
         he_output = he.process(low_contrast)
         self.assertEqual(he_output.shape, low_contrast.shape)
         self.assertEqual(he_output.dtype, np.uint8)
-        self.assertGreater(int(he_output.max() - he_output.min()), int(low_contrast.max() - low_contrast.min()))
+        self.assertGreater(
+            int(he_output.max() - he_output.min()),
+            int(low_contrast.max() - low_contrast.min()),
+        )
 
         clahe = ClaheContrastPreprocessor(clip_limit=3.0, tile_grid_size=(4, 4))
         output = clahe.process(low_contrast)
 
         self.assertEqual(output.shape, low_contrast.shape)
         self.assertEqual(output.dtype, np.uint8)
-        self.assertGreater(int(output.max() - output.min()), int(low_contrast.max() - low_contrast.min()))
+        self.assertGreater(
+            int(output.max() - output.min()),
+            int(low_contrast.max() - low_contrast.min()),
+        )
 
     def test_homomorphic_handles_uneven_illumination_and_flat_image(self) -> None:
         _y_coords, x_coords = np.mgrid[0:32, 0:32]
@@ -102,7 +114,9 @@ class ContrastTests(unittest.TestCase):
         reflectance[10:22, 8:24] = 60.0
         uneven = np.clip(illumination * reflectance, 0, 255).astype(np.uint8)
 
-        homomorphic = HomomorphicIlluminationPreprocessor(gamma_low=0.5, gamma_high=1.5, cutoff=8.0)
+        homomorphic = HomomorphicIlluminationPreprocessor(
+            gamma_low=0.5, gamma_high=1.5, cutoff=8.0
+        )
         output = homomorphic.process(uneven)
 
         self.assertEqual(output.shape, uneven.shape)
@@ -125,8 +139,13 @@ class ContrastTests(unittest.TestCase):
         self.assertEqual(unsharp.name, "unsharp_mask")
         self.assertEqual(highboost.name, "highboost")
         self.assertEqual(sharpened.dtype, np.uint8)
-        self.assertGreaterEqual(int(sharpened.max() - sharpened.min()), int(soft_edge.max() - soft_edge.min()))
-        self.assertGreaterEqual(int(boosted.max() - boosted.min()), int(sharpened.max() - sharpened.min()))
+        self.assertGreaterEqual(
+            int(sharpened.max() - sharpened.min()),
+            int(soft_edge.max() - soft_edge.min()),
+        )
+        self.assertGreaterEqual(
+            int(boosted.max() - boosted.min()), int(sharpened.max() - sharpened.min())
+        )
 
     def test_gamma_transformation_brightens_dark_and_darkens_bright(self) -> None:
         midtone = np.full((24, 24, 3), 100, dtype=np.uint8)
@@ -146,11 +165,19 @@ class RestorationTests(unittest.TestCase):
         clean = np.full((64, 128), 230, dtype=np.uint8)
         cv2.putText(clean, "OCR", (18, 46), cv2.FONT_HERSHEY_SIMPLEX, 1.2, 30, 3)
 
-        blurred = DocumentAugmentor().add_motion_blur(clean, kernel_size=7, angle_deg=0.0)
-        restored = WienerDeblurPreprocessor(kernel_size=7, angle_deg=0.0, noise_ratio_k=0.01).process(blurred)
+        blurred = DocumentAugmentor().add_motion_blur(
+            clean, kernel_size=7, angle_deg=0.0
+        )
+        restored = WienerDeblurPreprocessor(
+            kernel_size=7, angle_deg=0.0, noise_ratio_k=0.01
+        ).process(blurred)
 
-        blurred_mse = float(np.mean((blurred.astype(np.float32) - clean.astype(np.float32)) ** 2))
-        restored_mse = float(np.mean((restored.astype(np.float32) - clean.astype(np.float32)) ** 2))
+        blurred_mse = float(
+            np.mean((blurred.astype(np.float32) - clean.astype(np.float32)) ** 2)
+        )
+        restored_mse = float(
+            np.mean((restored.astype(np.float32) - clean.astype(np.float32)) ** 2)
+        )
 
         self.assertEqual(restored.shape, clean.shape)
         self.assertEqual(restored.dtype, np.uint8)
@@ -200,7 +227,9 @@ class BinarizationAndMorphologyTests(unittest.TestCase):
 class GeometryTests(unittest.TestCase):
     def test_deskew_corrects_rotated_text_block_and_handles_blank_image(self) -> None:
         canvas = np.full((120, 260), 255, dtype=np.uint8)
-        cv2.putText(canvas, "HCMUTE TEXT OCR", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 0, 2)
+        cv2.putText(
+            canvas, "HCMUTE TEXT OCR", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 0, 2
+        )
         deskewer = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
 
         for rotation_deg in (12.0, -12.0):

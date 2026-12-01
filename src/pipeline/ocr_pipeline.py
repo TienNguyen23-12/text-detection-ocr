@@ -32,7 +32,9 @@ class TextDetectionOCRPipeline:
         started_at = perf_counter()
         artifacts: list[PipelineStageArtifact] = []
 
-        preprocessed = self._apply_preprocessors(image, self._preprocessors, "preprocess", artifacts)
+        preprocessed = self._apply_preprocessors(
+            image, self._preprocessors, "preprocess", artifacts
+        )
         boxes = self._detector.detect(preprocessed)
         recognitions = self._recognize_boxes(preprocessed, boxes, artifacts)
 
@@ -83,7 +85,9 @@ class TextDetectionOCRPipeline:
             roi = crop_bounding_box(image, box, padding=self._roi_padding_px)
             if roi is None:
                 continue
-            processed_roi = self._apply_preprocessors(roi, self._roi_preprocessors, f"roi_{index}", artifacts)
+            processed_roi = self._apply_preprocessors(
+                roi, self._roi_preprocessors, f"roi_{index}", artifacts
+            )
             text, confidence = self._recognizer.recognize(processed_roi)
             results.append(RecognizedText(box=box, text=text, confidence=confidence))
         return results
