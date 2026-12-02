@@ -1,3 +1,4 @@
+from src.evaluation.ablation import AblationExperimentResult, AblationRunner
 from src.evaluation.benchmark import (
     BenchmarkRunner,
     BenchmarkRunResult,
@@ -23,6 +24,8 @@ from src.evaluation.metrics import (
 from src.evaluation.visualize_steps import DIPStepVisualizer
 
 __all__ = [
+    "AblationExperimentResult",
+    "AblationRunner",
     "BenchmarkRunResult",
     "BenchmarkRunner",
     "DIPStepVisualizer",
