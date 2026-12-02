@@ -96,7 +96,8 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(training_cfg.batch_size, 128)
         self.assertEqual(training_cfg.hard_negatives_per_image, 2)
         self.assertEqual(training_cfg.max_patches_per_source, 150000)
-        self.assertEqual(training_cfg.num_workers, 2)
+        self.assertEqual(training_cfg.num_workers, 0)
+        self.assertEqual(training_cfg.io_workers, 8)
         self.assertEqual(training_cfg.patch_size, (32, 64))
         self.assertEqual(training_cfg.seed, 42)
 

@@ -675,6 +675,14 @@ class TextRegionCNNTrainer:
         out_dir.mkdir(parents=True, exist_ok=True)
         weights_path = out_dir / "best_text_cnn.pth"
 
+        gpu_count = torch.cuda.device_count() if device.type == "cuda" else 0
+        print(
+            f"Starting epoch loop on {device} (gpus={gpu_count}, "
+            f"train_batches={len(train_loader)}, "
+            f"num_workers={self._config.num_workers})",
+            flush=True,
+        )
+
         history: list[EpochMetrics] = []
         best_val_acc = -1.0
         best_epoch = 0
@@ -896,9 +904,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     train_samples, val_samples, test_samples = load_dataset_splits_from_config(config)
+    source_summary = ICDAR2015DatasetLoader().summarize(
+        train_samples + val_samples + test_samples
+    )
     print(
         f"Loaded splits: train={len(train_samples)}, "
-        f"val={len(val_samples)}, test={len(test_samples)}",
+        f"val={len(val_samples)}, test={len(test_samples)} | "
+        f"sources={source_summary.source_counts}",
         flush=True,
     )
     trainer = TextRegionCNNTrainer(config=TrainingConfig.from_config_dict(config))
