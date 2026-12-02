@@ -18,9 +18,13 @@ from src.preprocessing.denoise import (
     MedianDenoisePreprocessor,
 )
 from src.preprocessing.geometry import DeskewPreprocessor
-from src.preprocessing.restoration import WienerDeblurPreprocessor
+from src.preprocessing.restoration import (
+    AdaptiveBlurSharpnessPreprocessor,
+    WienerDeblurPreprocessor,
+)
 
 __all__ = [
+    "AdaptiveBlurSharpnessPreprocessor",
     "AdaptiveMedianDenoisePreprocessor",
     "AdaptiveThresholdPreprocessor",
     "ClaheContrastPreprocessor",

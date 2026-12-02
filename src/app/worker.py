@@ -30,11 +30,9 @@ from src.pipeline.feedback_sync import (
 )
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
-    AdaptiveMedianDenoisePreprocessor,
+    AdaptiveBlurSharpnessPreprocessor,
     ClaheContrastPreprocessor,
     DeskewPreprocessor,
-    MorphologyCleanupPreprocessor,
-    OtsuThresholdPreprocessor,
     UnsharpMaskPreprocessor,
 )
 from src.recognition import CharacterCNNRecognizer, TesseractTextRecognizer
@@ -209,17 +207,14 @@ class PipelineFactory:
 
     def build_dip_preprocessors(self) -> list[BasePreprocessor]:
         return [
-            AdaptiveMedianDenoisePreprocessor(max_kernel_size=7),
+            AdaptiveBlurSharpnessPreprocessor(),
             ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
-            UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.0),
+            UnsharpMaskPreprocessor(sigma=1.0, weight_k=0.8),
             DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
         ]
 
     def build_roi_preprocessors(self) -> list[BasePreprocessor]:
-        return [
-            OtsuThresholdPreprocessor(invert=False),
-            MorphologyCleanupPreprocessor(operation="close", kernel_size=(3, 3)),
-        ]
+        return []
 
     def build_recognizer(
         self,
@@ -260,7 +255,22 @@ class PipelineFactory:
                 if cnn_weights_path is not None
                 else self.find_default_cnn_weights()
             )
-            return HybridCNNTextDetector(weights_path=resolved_weights)
+            proposal_detector = ClassicalMorphologyTextDetector(
+                edge_method="sobel_stretched",
+                morph_kernel_size=(15, 1),
+                open_kernel_size=(2, 2),
+                min_width=16,
+                min_height=8,
+                min_area=100,
+                max_area_ratio=0.35,
+                max_aspect_ratio=40.0,
+                suppress_border_lines=True,
+            )
+            return HybridCNNTextDetector(
+                proposal_detector=proposal_detector,
+                weights_path=resolved_weights,
+                confidence_threshold=0.45,
+            )
         if detector_kind == "opencv_east":
             resolved_east = (
                 east_model_path
@@ -392,6 +402,8 @@ class PipelineWorker(_ThreadBase):
             pipeline = self._get_pipeline()
             with self._model_lock:
                 result = pipeline.run(image)
+            if self._stop_requested or self.isInterruptionRequested():
+                return
             fps = 1000.0 / max(1.0, result.elapsed_ms)
             self.result_ready.emit(result, fps)
             self.status_changed.emit("Đã xử lý xong ảnh.")

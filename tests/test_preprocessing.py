@@ -22,7 +22,10 @@ from src.preprocessing.denoise import (
     MedianDenoisePreprocessor,
 )
 from src.preprocessing.geometry import DeskewPreprocessor
-from src.preprocessing.restoration import WienerDeblurPreprocessor
+from src.preprocessing.restoration import (
+    AdaptiveBlurSharpnessPreprocessor,
+    WienerDeblurPreprocessor,
+)
 
 
 class DenoiseTests(unittest.TestCase):
@@ -192,6 +195,25 @@ class RestorationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             WienerDeblurPreprocessor(noise_ratio_k=0.0)
 
+    def test_adaptive_blur_sharpness_sharpens_blur_and_denoises_impulses(
+        self,
+    ) -> None:
+        clean = np.full((64, 160), 230, dtype=np.uint8)
+        cv2.putText(clean, "TOEIC 675", (15, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 25, 2)
+        blurred = cv2.GaussianBlur(clean, (7, 7), 1.8)
+        restorer = AdaptiveBlurSharpnessPreprocessor(blur_laplacian_threshold=200.0)
+        restored = restorer.process(blurred)
+
+        blur_lap = float(cv2.Laplacian(blurred, cv2.CV_32F).var())
+        restored_lap = float(cv2.Laplacian(restored, cv2.CV_32F).var())
+        self.assertGreater(restored_lap, blur_lap)
+
+        noisy = np.full((64, 64), 140, dtype=np.uint8)
+        noisy[::4, ::4] = 255
+        noisy[2::4, 2::4] = 0
+        denoised = restorer.process(noisy)
+        self.assertLess(int(denoised.max() - denoised.min()), 255)
+
 
 class BinarizationAndMorphologyTests(unittest.TestCase):
     def test_otsu_and_adaptive_produce_binary_uint8_masks(self) -> None:
@@ -246,6 +268,26 @@ class GeometryTests(unittest.TestCase):
 
         blank = np.full((40, 40), 255, dtype=np.uint8)
         np.testing.assert_array_equal(deskewer.process(blank), blank)
+
+    def test_deskew_ignores_dark_desk_borders_on_tilted_document(self) -> None:
+        base = np.full((240, 480, 3), 230, dtype=np.uint8)
+        base[:, :70] = (30, 30, 30)
+        base[190:, :] = (40, 40, 40)
+        cv2.putText(
+            base, "Nguyen Thanh Tien", (120, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.85, 20, 2
+        )
+        cv2.putText(
+            base, "079206016519", (120, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.75, 20, 2
+        )
+        matrix = cv2.getRotationMatrix2D((240, 120), 7.0, 1.0)
+        tilted = cv2.warpAffine(base, matrix, (480, 240), borderValue=(25, 25, 25))
+
+        deskewer = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
+        detected_angle = deskewer.estimate_skew_angle(tilted)
+        self.assertGreater(abs(detected_angle), 4.0)
+
+        corrected = deskewer.process(tilted)
+        self.assertLess(abs(deskewer.estimate_skew_angle(corrected)), 1.5)
 
 
 if __name__ == "__main__":

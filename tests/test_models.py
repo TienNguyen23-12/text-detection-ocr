@@ -81,6 +81,176 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ClassicalMorphologyTextDetector(canny_low=100, canny_high=50)
 
+    def test_classical_detector_suppresses_form_borders_to_isolate_text(self) -> None:
+        canvas = np.full((200, 340, 3), 230, dtype=np.uint8)
+        cv2.rectangle(canvas, (30, 30), (260, 150), (40, 40, 40), 2)
+        cv2.putText(
+            canvas,
+            "079206016519",
+            (36, 66),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (20, 20, 20),
+            2,
+        )
+        cv2.putText(
+            canvas,
+            "Name",
+            (36, 118),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (20, 20, 20),
+            2,
+        )
+        detector = ClassicalMorphologyTextDetector(
+            edge_method="sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
+        boxes = detector.detect(canvas)
+        self.assertGreaterEqual(len(boxes), 2)
+        self.assertTrue(all(box.height < 60 for box in boxes))
+
+    def test_classical_detector_suppresses_slanted_border_line(self) -> None:
+        canvas = np.full((360, 420, 3), 220, dtype=np.uint8)
+        cv2.line(canvas, (76, 30), (68, 330), (40, 40, 40), 2)
+        cv2.putText(
+            canvas,
+            "079206016519",
+            (84, 110),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (20, 20, 20),
+            2,
+        )
+        cv2.putText(
+            canvas,
+            "2025/10/05",
+            (82, 240),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (20, 20, 20),
+            2,
+        )
+        detector = ClassicalMorphologyTextDetector(
+            edge_method="sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
+        boxes = detector.detect(canvas)
+        self.assertGreaterEqual(len(boxes), 2)
+        self.assertTrue(all(box.height < 60 for box in boxes))
+
+    def test_tophat_sobel_detects_both_bold_banner_and_faint_body_text(self) -> None:
+        canvas = np.full((360, 480, 3), 255, dtype=np.uint8)
+        canvas[:110, :] = (135, 125, 20)
+        cv2.putText(
+            canvas,
+            "Invoice",
+            (24, 78),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.1,
+            (255, 255, 255),
+            3,
+        )
+        cv2.putText(
+            canvas,
+            "DESCRIPTION",
+            (40, 210),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (150, 150, 150),
+            2,
+        )
+        cv2.putText(
+            canvas,
+            "Item 1",
+            (40, 280),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (145, 145, 145),
+            2,
+        )
+        detector = ClassicalMorphologyTextDetector(
+            edge_method="tophat_sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            min_width=16,
+            min_height=8,
+            min_area=100,
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
+        boxes = detector.detect(canvas)
+        self.assertTrue(any(box.y_min < 110 for box in boxes))
+        self.assertTrue(any(box.y_min > 150 for box in boxes))
+
+    def test_sobel_stretched_handles_two_tone_invoice_and_horizontal_rules(
+        self,
+    ) -> None:
+        invoice = np.full((360, 480, 3), 255, dtype=np.uint8)
+        invoice[:110, :] = (135, 125, 20)
+        cv2.putText(
+            invoice,
+            "Invoice",
+            (24, 78),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.1,
+            (255, 255, 255),
+            3,
+        )
+        cv2.putText(
+            invoice,
+            "DESCRIPTION",
+            (40, 210),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (150, 150, 150),
+            2,
+        )
+        detector = ClassicalMorphologyTextDetector(
+            edge_method="sobel_stretched",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            min_width=16,
+            min_height=8,
+            min_area=100,
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
+        inv_boxes = detector.detect(invoice)
+        self.assertTrue(any(box.y_min < 110 for box in inv_boxes))
+        self.assertTrue(any(box.y_min > 150 for box in inv_boxes))
+
+        ruled = np.full((360, 640, 3), 215, dtype=np.uint8)
+        cv2.line(ruled, (40, 120), (600, 120), (40, 40, 40), 2)
+        cv2.rectangle(ruled, (260, 130), (500, 144), (30, 30, 30), -1)
+        cv2.putText(
+            ruled,
+            "079206016519",
+            (50, 108),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (20, 20, 20),
+            2,
+        )
+        cv2.putText(
+            ruled,
+            "2025/10/05",
+            (50, 220),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (20, 20, 20),
+            2,
+        )
+        ruled_boxes = detector.detect(ruled)
+        self.assertGreaterEqual(len(ruled_boxes), 2)
+        self.assertTrue(all(box.height < 60 for box in ruled_boxes))
+
     def test_east_detector_decodes_mock_outputs_and_scales_boxes(self) -> None:
         scores = np.zeros((1, 1, 80, 80), dtype=np.float32)
         geometry = np.zeros((1, 5, 80, 80), dtype=np.float32)
@@ -147,6 +317,69 @@ class RecognizerAndClassifierTests(unittest.TestCase):
         )
         empty_recognizer = TesseractTextRecognizer(ocr_backend=empty_backend)
         self.assertEqual(empty_recognizer.recognize(roi), ("", 0.0))
+
+    def test_tesseract_adaptive_psm_falls_back_and_upscales_small_roi(self) -> None:
+        recorded_configs: list[str] = []
+        recorded_shapes: list[tuple[int, ...]] = []
+
+        def _mock_image_to_data(
+            image: np.ndarray, **kwargs: object
+        ) -> dict[str, list[str]]:
+            recorded_shapes.append(image.shape)
+            config = str(kwargs.get("config", ""))
+            recorded_configs.append(config)
+            if "--psm 6" in config:
+                return {"text": ["", ""], "conf": ["-1", "-1"]}
+            return {"text": ["675"], "conf": ["91"]}
+
+        fake_backend = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            image_to_data=_mock_image_to_data,
+        )
+        recognizer = TesseractTextRecognizer(
+            language="eng",
+            ocr_backend=fake_backend,
+            min_ocr_height=48,
+            border_pad_px=8,
+        )
+        small_square = np.full((36, 40, 3), 240, dtype=np.uint8)
+        text, confidence = recognizer.recognize(small_square)
+
+        self.assertEqual(text, "675")
+        self.assertAlmostEqual(confidence, 0.91, places=4)
+        self.assertEqual(recorded_configs, ["--oem 3 --psm 6", "--oem 3 --psm 11"])
+        self.assertGreaterEqual(recorded_shapes[0][0], 48 + 16)
+        self.assertGreaterEqual(recorded_shapes[0][1], 40 + 16)
+
+    def test_tesseract_inner_crop_fallback_recovers_circled_square_roi(self) -> None:
+        recorded_shapes: list[tuple[int, ...]] = []
+
+        def _mock_image_to_data(
+            image: np.ndarray, **kwargs: object
+        ) -> dict[str, list[str]]:
+            recorded_shapes.append(image.shape)
+            if len(recorded_shapes) <= 3:
+                return {"text": [""], "conf": ["-1"]}
+            return {"text": ["675"], "conf": ["95"]}
+
+        fake_backend = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            image_to_data=_mock_image_to_data,
+        )
+        recognizer = TesseractTextRecognizer(
+            language="eng",
+            ocr_backend=fake_backend,
+            min_ocr_height=0,
+            border_pad_px=0,
+        )
+        square_roi = np.full((80, 80, 3), 240, dtype=np.uint8)
+        text, confidence = recognizer.recognize(square_roi)
+
+        self.assertEqual(text, "675")
+        self.assertAlmostEqual(confidence, 0.95, places=4)
+        self.assertEqual(len(recorded_shapes), 4)
+        self.assertLess(recorded_shapes[-1][0], 80)
+        self.assertLess(recorded_shapes[-1][1], 80)
 
     def test_hu_moments_classifier_separates_distinct_shapes(self) -> None:
         circle_a = np.zeros((48, 48), dtype=np.uint8)

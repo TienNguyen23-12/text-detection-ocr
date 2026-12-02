@@ -49,6 +49,13 @@ class ICDAR2015DatasetLoader:
     _IMAGE_EXTENSIONS: ClassVar[frozenset[str]] = frozenset(
         {".jpg", ".jpeg", ".png", ".bmp"}
     )
+    _JSON_MANIFEST_CANDIDATES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("TextOCR_0.1_train.json", "textocr"),
+        ("TextOCR_0.1_val.json", "textocr"),
+        ("cocotext.v2.json", "cocotext"),
+        ("COCO_Text.json", "cocotext"),
+        ("annotations.json", "textocr"),
+    )
     _LAYOUT_CANDIDATES: ClassVar[tuple[tuple[str, str, str], ...]] = (
         (
             "ch4_training_images",
@@ -66,8 +73,27 @@ class ICDAR2015DatasetLoader:
         ("dataset/testing_data/images", "dataset/testing_data/annotations", "funsd"),
         ("training_data/images", "training_data/annotations", "funsd"),
         ("testing_data/images", "testing_data/annotations", "funsd"),
+        ("images/Train", "labels/Train", "totaltext"),
+        ("images/train", "labels/train", "totaltext"),
+        ("images/Test", "labels/Test", "totaltext"),
+        ("images", "labels", "totaltext"),
+        ("ctw1500_train_images", "ctw1500_train_labels", "ctw1500"),
+        ("ctw1500_test_images", "ctw1500_test_labels", "ctw1500"),
+        ("train/text_image", "train/text_label_circum", "ctw1500"),
+        ("train/image", "train/json", "cord"),
+        ("dev/image", "dev/json", "cord"),
         ("images", "annotations", "funsd"),
         ("images", "gt", "icdar2015"),
+        ("data", "data", "cocotext"),
+    )
+    _WORD_CROP_DIR_CANDIDATES: ClassVar[tuple[tuple[str, str], ...]] = (
+        ("SynthText_cropped/croppedimages", "synthtext"),
+        ("croppedimages", "synthtext"),
+        ("IIIT5K-Word_V3.0/IIIT5K/train", "iiit5k"),
+        ("IIIT5K-Word_V3.0/IIIT5K/test", "iiit5k"),
+        ("IIIT5K/train", "iiit5k"),
+        ("IIIT5K/test", "iiit5k"),
+        ("word_crops", "word_crop"),
     )
 
     def load_from_root(
@@ -75,22 +101,77 @@ class ICDAR2015DatasetLoader:
         root_dir: Path,
         split: str = "unassigned",
         source: str | None = None,
+        dataset_format: str | None = None,
+        max_samples: int | None = None,
+        seed: int = 42,
     ) -> list[DatasetSample]:
         root = Path(root_dir)
         if not root.exists():
             raise FileNotFoundError(f"Dataset root does not exist: {root}")
 
+        if dataset_format == "word_crop":
+            resolved_source = "word_crop" if source is None else source
+            return self._load_word_crop_dir(
+                root=root,
+                split=split,
+                source=resolved_source,
+                max_samples=max_samples,
+                seed=seed,
+            )
+
+        for manifest_name, detected_source in self._JSON_MANIFEST_CANDIDATES:
+            manifest_path = root / manifest_name
+            if manifest_path.is_file():
+                resolved_source = detected_source if source is None else source
+                return self._load_json_manifest(
+                    root=root,
+                    manifest_path=manifest_path,
+                    split=split,
+                    source=resolved_source,
+                    max_samples=max_samples,
+                    seed=seed,
+                )
+
         for img_rel, gt_rel, detected_source in self._LAYOUT_CANDIDATES:
             images_dir = root / img_rel
             gt_dir = root / gt_rel
             if images_dir.is_dir() and gt_dir.is_dir():
+                if images_dir == gt_dir and not self._has_paired_text_annotations(
+                    images_dir
+                ):
+                    continue
                 resolved_source = detected_source if source is None else source
                 return self.load(
                     images_dir=images_dir,
                     gt_dir=gt_dir,
                     split=split,
                     source=resolved_source,
+                    max_samples=max_samples,
+                    seed=seed,
                 )
+
+        for crop_rel, detected_source in self._WORD_CROP_DIR_CANDIDATES:
+            crop_dir = root / crop_rel
+            if crop_dir.is_dir():
+                resolved_source = detected_source if source is None else source
+                return self._load_word_crop_dir(
+                    root=crop_dir,
+                    split=split,
+                    source=resolved_source,
+                    max_samples=max_samples,
+                    seed=seed,
+                )
+
+        if self._has_paired_text_annotations(root):
+            resolved_source = "cocotext" if source is None else source
+            return self.load(
+                images_dir=root,
+                gt_dir=root,
+                split=split,
+                source=resolved_source,
+                max_samples=max_samples,
+                seed=seed,
+            )
 
         raise FileNotFoundError(
             f"Could not detect supported dataset image/gt layout under: {root}"
@@ -100,11 +181,31 @@ class ICDAR2015DatasetLoader:
         self,
         sources: list[tuple[str, Path]],
         split: str = "unassigned",
+        max_samples_by_source: dict[str, int] | None = None,
+        format_by_source: dict[str, str] | None = None,
+        seed: int = 42,
     ) -> list[DatasetSample]:
         combined: list[DatasetSample] = []
-        for source_name, root_dir in sources:
+        for idx, (source_name, root_dir) in enumerate(sources):
+            max_samples = (
+                max_samples_by_source.get(source_name)
+                if max_samples_by_source is not None
+                else None
+            )
+            dataset_format = (
+                format_by_source.get(source_name)
+                if format_by_source is not None
+                else None
+            )
             combined.extend(
-                self.load_from_root(root_dir=root_dir, split=split, source=source_name)
+                self.load_from_root(
+                    root_dir=root_dir,
+                    split=split,
+                    source=source_name,
+                    dataset_format=dataset_format,
+                    max_samples=max_samples,
+                    seed=seed + idx,
+                )
             )
         return combined
 
@@ -114,6 +215,8 @@ class ICDAR2015DatasetLoader:
         gt_dir: Path | None = None,
         split: str = "unassigned",
         source: str = "icdar2015",
+        max_samples: int | None = None,
+        seed: int = 42,
     ) -> list[DatasetSample]:
         images_path = Path(images_dir)
         if not images_path.is_dir():
@@ -125,14 +228,20 @@ class ICDAR2015DatasetLoader:
             for path in images_path.iterdir()
             if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS
         )
+        image_files = self._subsample_items(image_files, max_samples, seed)
 
         samples: list[DatasetSample] = []
         for image_path in image_files:
-            with Image.open(image_path) as handle:
-                width, height = handle.size
+            try:
+                with Image.open(image_path) as handle:
+                    width, height = handle.size
+            except (OSError, ValueError):
+                continue
             gt_path = self._resolve_gt_path(image_path, gt_root)
             annotations = (
-                self.parse_ground_truth(gt_path) if gt_path is not None else []
+                self.parse_ground_truth(gt_path, image_size=(width, height))
+                if gt_path is not None
+                else []
             )
             samples.append(
                 DatasetSample(
@@ -148,14 +257,20 @@ class ICDAR2015DatasetLoader:
             )
         return samples
 
-    def parse_ground_truth(self, gt_path: Path) -> list[TextAnnotation]:
+    def parse_ground_truth(
+        self,
+        gt_path: Path,
+        image_size: tuple[int, int] | None = None,
+    ) -> list[TextAnnotation]:
         path = Path(gt_path)
         if path.suffix.lower() == ".json":
             return self.parse_funsd_ground_truth(path)
-        return self._parse_quad_ground_truth(path)
+        return self._parse_text_ground_truth(path, image_size=image_size)
 
     def parse_funsd_ground_truth(self, gt_path: Path) -> list[TextAnnotation]:
         payload = json.loads(Path(gt_path).read_text(encoding="utf-8-sig"))
+        if "valid_line" in payload:
+            return self._parse_cord_payload(payload)
         form_items = payload.get("form", [])
         annotations: list[TextAnnotation] = []
         for item in form_items:
@@ -167,44 +282,358 @@ class ICDAR2015DatasetLoader:
                     annotations.append(annotation)
         return annotations
 
-    def _parse_quad_ground_truth(self, gt_path: Path) -> list[TextAnnotation]:
-        content = gt_path.read_text(encoding="utf-8-sig")
+    def _parse_cord_payload(self, payload: dict[str, object]) -> list[TextAnnotation]:
+        raw_lines = payload.get("valid_line", [])
+        if not isinstance(raw_lines, list):
+            return []
+        annotations: list[TextAnnotation] = []
+        for line_item in raw_lines:
+            if not isinstance(line_item, dict):
+                continue
+            words = line_item.get("words", [])
+            if not isinstance(words, list):
+                continue
+            for word in words:
+                if not isinstance(word, dict):
+                    continue
+                quad = word.get("quad")
+                if not isinstance(quad, dict):
+                    continue
+                try:
+                    xs = [int(float(quad[f"x{idx}"])) for idx in range(1, 5)]
+                    ys = [int(float(quad[f"y{idx}"])) for idx in range(1, 5)]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                x_min, x_max = min(xs), max(xs)
+                y_min, y_max = min(ys), max(ys)
+                if x_max <= x_min or y_max <= y_min:
+                    continue
+                transcription = str(word.get("text", "")).strip()
+                legible = bool(transcription and transcription != "###")
+                polygon = tuple((xs[idx], ys[idx]) for idx in range(4))
+                annotations.append(
+                    TextAnnotation(
+                        box=BoundingBox(
+                            x_min=x_min,
+                            y_min=y_min,
+                            x_max=x_max,
+                            y_max=y_max,
+                            confidence=1.0,
+                            polygon=polygon,
+                        ),
+                        transcription=transcription,
+                        legible=legible,
+                    )
+                )
+        return annotations
+
+    def _parse_text_ground_truth(
+        self,
+        gt_path: Path,
+        image_size: tuple[int, int] | None = None,
+    ) -> list[TextAnnotation]:
+        content = gt_path.read_text(encoding="utf-8-sig", errors="replace")
         annotations: list[TextAnnotation] = []
         for raw_line in content.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
-            parts = line.split(",", maxsplit=8)
-            if len(parts) < 9:
+            if "," in line:
+                annotation = self._parse_polygon_line(line)
+                if annotation is not None:
+                    annotations.append(annotation)
                 continue
+            if image_size is not None:
+                annotation = self._parse_yolo_line(line, image_size=image_size)
+                if annotation is not None:
+                    annotations.append(annotation)
+        return annotations
+
+    def _parse_polygon_line(self, line: str) -> TextAnnotation | None:
+        if ",####" in line:
+            coord_part, transcription = line.split(",####", maxsplit=1)
+            raw_tokens = [token.strip() for token in coord_part.split(",")]
+            if len(raw_tokens) < 8 or len(raw_tokens) % 2 != 0:
+                return None
             try:
-                coords = [int(float(token.strip())) for token in parts[:8]]
+                numeric_coords = [int(float(token)) for token in raw_tokens]
             except ValueError:
+                return None
+            transcription = transcription.strip()
+        else:
+            raw_parts = line.split(",", maxsplit=8)
+            if len(raw_parts) < 9:
+                return None
+            try:
+                numeric_coords = [int(float(token.strip())) for token in raw_parts[:8]]
+            except ValueError:
+                return None
+            transcription = raw_parts[8].strip()
+
+        xs = numeric_coords[0::2]
+        ys = numeric_coords[1::2]
+        x_min, x_max = min(xs), max(xs)
+        y_min, y_max = min(ys), max(ys)
+        if x_max <= x_min or y_max <= y_min:
+            return None
+
+        polygon = tuple((xs[idx], ys[idx]) for idx in range(len(xs)))
+        legible = bool(transcription and transcription != "###")
+        return TextAnnotation(
+            box=BoundingBox(
+                x_min=x_min,
+                y_min=y_min,
+                x_max=x_max,
+                y_max=y_max,
+                confidence=1.0,
+                polygon=polygon,
+            ),
+            transcription=transcription,
+            legible=legible,
+        )
+
+    def _parse_yolo_line(
+        self,
+        line: str,
+        image_size: tuple[int, int],
+    ) -> TextAnnotation | None:
+        tokens = line.split()
+        if len(tokens) < 5:
+            return None
+        try:
+            cx = float(tokens[1])
+            cy = float(tokens[2])
+            bw = float(tokens[3])
+            bh = float(tokens[4])
+        except ValueError:
+            return None
+        if bw <= 0.0 or bh <= 0.0 or bw > 1.05 or bh > 1.05:
+            return None
+        img_w, img_h = image_size
+        x_min = max(0, int(round((cx - bw * 0.5) * img_w)))
+        y_min = max(0, int(round((cy - bh * 0.5) * img_h)))
+        x_max = min(img_w, int(round((cx + bw * 0.5) * img_w)))
+        y_max = min(img_h, int(round((cy + bh * 0.5) * img_h)))
+        if x_max <= x_min or y_max <= y_min:
+            return None
+        polygon = ((x_min, y_min), (x_max, y_min), (x_max, y_max), (x_min, y_max))
+        return TextAnnotation(
+            box=BoundingBox(
+                x_min=x_min,
+                y_min=y_min,
+                x_max=x_max,
+                y_max=y_max,
+                confidence=1.0,
+                polygon=polygon,
+            ),
+            transcription="",
+            legible=True,
+        )
+
+    def _load_json_manifest(
+        self,
+        root: Path,
+        manifest_path: Path,
+        split: str,
+        source: str,
+        max_samples: int | None,
+        seed: int,
+    ) -> list[DatasetSample]:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        imgs_map = payload.get("imgs", {})
+        anns_map = payload.get("anns", {})
+        if not isinstance(imgs_map, dict) or not isinstance(anns_map, dict):
+            raise ValueError(f"Unsupported JSON manifest schema: {manifest_path}")
+
+        anns_by_image: dict[str, list[TextAnnotation]] = {}
+        for raw_ann in anns_map.values():
+            if not isinstance(raw_ann, dict):
                 continue
-            xs = coords[0::2]
-            ys = coords[1::2]
-            x_min, x_max = min(xs), max(xs)
-            y_min, y_max = min(ys), max(ys)
-            if x_max <= x_min or y_max <= y_min:
+            image_id = str(raw_ann.get("image_id", ""))
+            annotation = self._parse_xywh_manifest_entry(raw_ann)
+            if image_id and annotation is not None:
+                anns_by_image.setdefault(image_id, []).append(annotation)
+
+        image_index = self._build_image_index(root)
+        candidates: list[tuple[str, dict[str, object], Path]] = []
+        for image_id in sorted(imgs_map.keys(), key=str):
+            img_meta = imgs_map[image_id]
+            if not isinstance(img_meta, dict):
                 continue
-            polygon = tuple((xs[idx], ys[idx]) for idx in range(4))
-            transcription = parts[8].strip()
-            legible = bool(transcription and transcription != "###")
-            annotations.append(
-                TextAnnotation(
-                    box=BoundingBox(
-                        x_min=x_min,
-                        y_min=y_min,
-                        x_max=x_max,
-                        y_max=y_max,
-                        confidence=1.0,
-                        polygon=polygon,
-                    ),
-                    transcription=transcription,
-                    legible=legible,
+            resolved_path = self._resolve_manifest_image_path(
+                root=root,
+                file_name=str(img_meta.get("file_name", "")),
+                image_index=image_index,
+            )
+            if resolved_path is None:
+                continue
+            candidates.append((str(image_id), img_meta, resolved_path))
+
+        selected = self._subsample_items(candidates, max_samples, seed)
+        samples: list[DatasetSample] = []
+        for image_id, img_meta, image_path in selected:
+            width = int(img_meta.get("width", 0) or 0)
+            height = int(img_meta.get("height", 0) or 0)
+            if width <= 0 or height <= 0:
+                try:
+                    with Image.open(image_path) as handle:
+                        width, height = handle.size
+                except (OSError, ValueError):
+                    continue
+            samples.append(
+                DatasetSample(
+                    image_path=image_path,
+                    gt_path=manifest_path,
+                    split=split,
+                    width=width,
+                    height=height,
+                    extension=image_path.suffix.lower(),
+                    annotations=anns_by_image.get(image_id, []),
+                    source=source,
                 )
             )
-        return annotations
+        return samples
+
+    def _parse_xywh_manifest_entry(
+        self, entry: dict[str, object]
+    ) -> TextAnnotation | None:
+        raw_box = entry.get("bbox")
+        if not isinstance(raw_box, list) or len(raw_box) != 4:
+            return None
+        try:
+            x, y, w, h = (float(value) for value in raw_box)
+        except (TypeError, ValueError):
+            return None
+        x_min = max(0, int(round(x)))
+        y_min = max(0, int(round(y)))
+        x_max = int(round(x + w))
+        y_max = int(round(y + h))
+        if x_max <= x_min or y_max <= y_min:
+            return None
+        transcription = str(entry.get("utf8_string", "")).strip()
+        legibility = str(entry.get("legibility", "")).strip().lower()
+        if legibility == "illegible":
+            legible = False
+        elif legibility == "legible":
+            legible = True
+        else:
+            legible = bool(transcription and transcription not in {".", "###"})
+        polygon = ((x_min, y_min), (x_max, y_min), (x_max, y_max), (x_min, y_max))
+        return TextAnnotation(
+            box=BoundingBox(
+                x_min=x_min,
+                y_min=y_min,
+                x_max=x_max,
+                y_max=y_max,
+                confidence=1.0,
+                polygon=polygon,
+            ),
+            transcription=transcription,
+            legible=legible,
+        )
+
+    def _load_word_crop_dir(
+        self,
+        root: Path,
+        split: str,
+        source: str,
+        max_samples: int | None,
+        seed: int,
+    ) -> list[DatasetSample]:
+        image_files = sorted(
+            path
+            for path in root.rglob("*")
+            if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS
+        )
+        if not image_files:
+            raise FileNotFoundError(f"No word-crop images found under: {root}")
+        selected = self._subsample_items(image_files, max_samples, seed)
+
+        samples: list[DatasetSample] = []
+        for image_path in selected:
+            try:
+                with Image.open(image_path) as handle:
+                    width, height = handle.size
+            except (OSError, ValueError):
+                continue
+            if width <= 0 or height <= 0:
+                continue
+            polygon = ((0, 0), (width, 0), (width, height), (0, height))
+            box = BoundingBox(
+                x_min=0,
+                y_min=0,
+                x_max=width,
+                y_max=height,
+                confidence=1.0,
+                polygon=polygon,
+            )
+            samples.append(
+                DatasetSample(
+                    image_path=image_path,
+                    gt_path=None,
+                    split=split,
+                    width=width,
+                    height=height,
+                    extension=image_path.suffix.lower(),
+                    annotations=[
+                        TextAnnotation(
+                            box=box,
+                            transcription=image_path.stem,
+                            legible=True,
+                        )
+                    ],
+                    source=source,
+                )
+            )
+        return samples
+
+    def _build_image_index(self, root: Path) -> dict[str, Path]:
+        index: dict[str, Path] = {}
+        for path in root.rglob("*"):
+            if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS:
+                index.setdefault(path.name, path)
+        return index
+
+    def _resolve_manifest_image_path(
+        self,
+        root: Path,
+        file_name: str,
+        image_index: dict[str, Path],
+    ) -> Path | None:
+        if not file_name:
+            return None
+        direct = root / file_name
+        if direct.is_file():
+            return direct
+        basename = Path(file_name).name
+        return image_index.get(basename)
+
+    def _has_paired_text_annotations(self, directory: Path) -> bool:
+        has_image = False
+        has_txt = False
+        for path in directory.iterdir():
+            if not path.is_file():
+                continue
+            suffix = path.suffix.lower()
+            if suffix in self._IMAGE_EXTENSIONS:
+                has_image = True
+            elif suffix == ".txt":
+                has_txt = True
+            if has_image and has_txt:
+                return True
+        return False
+
+    def _subsample_items(
+        self,
+        items: list,
+        max_samples: int | None,
+        seed: int,
+    ) -> list:
+        if max_samples is None or max_samples <= 0 or len(items) <= max_samples:
+            return items
+        rng = random.Random(seed)
+        indices = sorted(rng.sample(range(len(items)), max_samples))
+        return [items[idx] for idx in indices]
 
     def _parse_xyxy_entry(self, entry: dict[str, object]) -> TextAnnotation | None:
         raw_box = entry.get("box")
