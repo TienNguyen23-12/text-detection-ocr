@@ -1,6 +1,7 @@
 import argparse
 import csv
 import random
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -100,6 +101,7 @@ class TrainingConfig:
     max_negative_iou: float = 0.1
     max_patches_per_source: int | None = None
     num_workers: int = 0
+    io_workers: int = 8
     seed: int = 42
     device: str = "auto"
     augment_train: bool = True
@@ -121,6 +123,8 @@ class TrainingConfig:
             raise ValueError("max_patches_per_source must be > 0")
         if self.num_workers < 0:
             raise ValueError("num_workers must be >= 0")
+        if self.io_workers <= 0:
+            raise ValueError("io_workers must be > 0")
 
     @classmethod
     def from_config_dict(cls, config: dict[str, Any]) -> "TrainingConfig":
@@ -143,6 +147,7 @@ class TrainingConfig:
             max_negative_iou=float(training_cfg.get("max_negative_iou", 0.1)),
             max_patches_per_source=max_patches,
             num_workers=int(training_cfg.get("num_workers", 0)),
+            io_workers=int(training_cfg.get("io_workers", 8)),
             seed=int(dataset_cfg.get("seed", 42)),
             device=str(training_cfg.get("device", "auto")),
             augment_train=bool(training_cfg.get("augment_train", True)),
@@ -224,6 +229,7 @@ class TextPatchDatasetBuilder:
         hard_negatives_per_image: int = 0,
         max_patches_per_source: int | None = None,
         skip_unreadable: bool = True,
+        io_workers: int = 8,
         progress_interval: int = 5000,
         progress_label: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -232,95 +238,79 @@ class TextPatchDatasetBuilder:
         patch_labels: list[int] = []
         source_counts: dict[str, int] = {}
         total_samples = len(samples)
+        processed_count = 0
+        chunk_size = 64
 
-        for sample_idx, sample in enumerate(samples, start=1):
-            source_used = source_counts.get(sample.source, 0)
-            if (
-                max_patches_per_source is not None
-                and source_used >= max_patches_per_source
-            ):
-                continue
+        use_pool = io_workers > 1 and total_samples > 16
+        executor = ThreadPoolExecutor(max_workers=io_workers) if use_pool else None
+        try:
+            cursor = 0
+            while cursor < total_samples:
+                chunk_samples: list[DatasetSample] = []
+                while cursor < total_samples and len(chunk_samples) < chunk_size:
+                    candidate = samples[cursor]
+                    cursor += 1
+                    source_used = source_counts.get(candidate.source, 0)
+                    if (
+                        max_patches_per_source is not None
+                        and source_used >= max_patches_per_source
+                    ):
+                        continue
+                    chunk_samples.append(candidate)
 
-            image = cv2.imread(str(sample.image_path))
-            if image is None:
-                if skip_unreadable:
-                    continue
-                raise FileNotFoundError(
-                    f"Unable to read sample image: {sample.image_path}"
-                )
-            gray = to_grayscale(image)
-            gt_boxes = [ann.box for ann in sample.annotations]
-
-            remaining_for_source = (
-                max_patches_per_source - source_used
-                if max_patches_per_source is not None
-                else None
-            )
-            added_from_sample = 0
-
-            for box in gt_boxes:
-                if (
-                    remaining_for_source is not None
-                    and added_from_sample >= remaining_for_source
-                ):
+                if not chunk_samples:
                     break
-                roi = crop_bounding_box(gray, box, padding=roi_padding_px)
-                if roi is None:
-                    continue
-                patch_images.append(self.prepare_patch_uint8(roi, patch_size))
-                patch_labels.append(1)
-                added_from_sample += 1
-                if augment_positives and (
-                    remaining_for_source is None
-                    or added_from_sample < remaining_for_source
-                ):
-                    augmented = self._augment_positive_roi(roi, rng)
-                    patch_images.append(self.prepare_patch_uint8(augmented, patch_size))
-                    patch_labels.append(1)
-                    added_from_sample += 1
 
-            negative_boxes = self._sample_negative_boxes(
-                image_shape=gray.shape[:2],
-                gt_boxes=gt_boxes,
-                count=negatives_per_image,
-                max_iou=max_negative_iou,
-                rng=rng,
-            )
-            if hard_negatives_per_image > 0:
-                negative_boxes.extend(
-                    self._sample_hard_negative_boxes(
-                        gray=gray,
-                        gt_boxes=gt_boxes,
-                        count=hard_negatives_per_image,
-                        max_iou=max_negative_iou,
-                        rng=rng,
+                decoded_images = self._decode_image_chunk(chunk_samples, executor)
+                for sample, image in zip(chunk_samples, decoded_images, strict=True):
+                    source_used = source_counts.get(sample.source, 0)
+                    if (
+                        max_patches_per_source is not None
+                        and source_used >= max_patches_per_source
+                    ):
+                        continue
+                    if image is None:
+                        if skip_unreadable:
+                            continue
+                        raise FileNotFoundError(
+                            f"Unable to read sample image: {sample.image_path}"
+                        )
+
+                    remaining_for_source = (
+                        max_patches_per_source - source_used
+                        if max_patches_per_source is not None
+                        else None
                     )
-                )
-
-            for neg_box in negative_boxes:
-                if (
-                    remaining_for_source is not None
-                    and added_from_sample >= remaining_for_source
-                ):
-                    break
-                roi = crop_bounding_box(gray, neg_box, padding=0)
-                if roi is None:
-                    continue
-                patch_images.append(self.prepare_patch_uint8(roi, patch_size))
-                patch_labels.append(0)
-                added_from_sample += 1
-
-            source_counts[sample.source] = source_used + added_from_sample
-            if (
-                progress_label is not None
-                and progress_interval > 0
-                and sample_idx % progress_interval == 0
-            ):
-                print(
-                    f"[{progress_label}] Processed {sample_idx}/{total_samples} images "
-                    f"-> {len(patch_labels)} patches",
-                    flush=True,
-                )
+                    added_from_sample = self._extract_sample_patches(
+                        image=image,
+                        sample=sample,
+                        patch_size=patch_size,
+                        roi_padding_px=roi_padding_px,
+                        negatives_per_image=negatives_per_image,
+                        hard_negatives_per_image=hard_negatives_per_image,
+                        max_negative_iou=max_negative_iou,
+                        augment_positives=augment_positives,
+                        remaining_for_source=remaining_for_source,
+                        rng=rng,
+                        patch_images=patch_images,
+                        patch_labels=patch_labels,
+                    )
+                    source_counts[sample.source] = source_used + added_from_sample
+                    processed_count += 1
+                    if (
+                        progress_label is not None
+                        and progress_interval > 0
+                        and processed_count % progress_interval == 0
+                    ):
+                        print(
+                            f"[{progress_label}] Processed "
+                            f"{processed_count}/{total_samples} images -> "
+                            f"{len(patch_labels)} patches",
+                            flush=True,
+                        )
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
 
         if not patch_images:
             empty_shape = (0, 1, patch_size[0], patch_size[1])
@@ -340,6 +330,88 @@ class TextPatchDatasetBuilder:
             np.stack(patch_images, axis=0).astype(np.uint8),
             labels_array,
         )
+
+    def _decode_image_chunk(
+        self,
+        chunk_samples: list[DatasetSample],
+        executor: ThreadPoolExecutor | None,
+    ) -> list[np.ndarray | None]:
+        paths = [str(sample.image_path) for sample in chunk_samples]
+        if executor is None:
+            return [cv2.imread(path) for path in paths]
+        return list(executor.map(cv2.imread, paths))
+
+    def _extract_sample_patches(
+        self,
+        image: np.ndarray,
+        sample: DatasetSample,
+        patch_size: tuple[int, int],
+        roi_padding_px: int,
+        negatives_per_image: int,
+        hard_negatives_per_image: int,
+        max_negative_iou: float,
+        augment_positives: bool,
+        remaining_for_source: int | None,
+        rng: random.Random,
+        patch_images: list[np.ndarray],
+        patch_labels: list[int],
+    ) -> int:
+        gray = to_grayscale(image)
+        gt_boxes = [ann.box for ann in sample.annotations]
+        added_from_sample = 0
+
+        for box in gt_boxes:
+            if (
+                remaining_for_source is not None
+                and added_from_sample >= remaining_for_source
+            ):
+                break
+            roi = crop_bounding_box(gray, box, padding=roi_padding_px)
+            if roi is None:
+                continue
+            patch_images.append(self.prepare_patch_uint8(roi, patch_size))
+            patch_labels.append(1)
+            added_from_sample += 1
+            if augment_positives and (
+                remaining_for_source is None or added_from_sample < remaining_for_source
+            ):
+                augmented = self._augment_positive_roi(roi, rng)
+                patch_images.append(self.prepare_patch_uint8(augmented, patch_size))
+                patch_labels.append(1)
+                added_from_sample += 1
+
+        negative_boxes = self._sample_negative_boxes(
+            image_shape=gray.shape[:2],
+            gt_boxes=gt_boxes,
+            count=negatives_per_image,
+            max_iou=max_negative_iou,
+            rng=rng,
+        )
+        if hard_negatives_per_image > 0:
+            negative_boxes.extend(
+                self._sample_hard_negative_boxes(
+                    gray=gray,
+                    gt_boxes=gt_boxes,
+                    count=hard_negatives_per_image,
+                    max_iou=max_negative_iou,
+                    rng=rng,
+                )
+            )
+
+        for neg_box in negative_boxes:
+            if (
+                remaining_for_source is not None
+                and added_from_sample >= remaining_for_source
+            ):
+                break
+            roi = crop_bounding_box(gray, neg_box, padding=0)
+            if roi is None:
+                continue
+            patch_images.append(self.prepare_patch_uint8(roi, patch_size))
+            patch_labels.append(0)
+            added_from_sample += 1
+
+        return added_from_sample
 
     def _augment_positive_roi(self, roi: np.ndarray, rng: random.Random) -> np.ndarray:
         alpha = rng.uniform(0.85, 1.15)
@@ -531,6 +603,7 @@ class TextRegionCNNTrainer:
             seed=self._config.seed,
             augment_positives=self._config.augment_train,
             skip_unreadable=True,
+            io_workers=self._config.io_workers,
             progress_interval=5000,
             progress_label="train",
         )
@@ -553,6 +626,7 @@ class TextRegionCNNTrainer:
             seed=self._config.seed + 1,
             augment_positives=False,
             skip_unreadable=True,
+            io_workers=self._config.io_workers,
             progress_interval=5000,
             progress_label="val",
         )

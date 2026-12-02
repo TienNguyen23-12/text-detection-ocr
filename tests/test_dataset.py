@@ -338,6 +338,31 @@ class ICDAR2015DatasetLoaderTests(unittest.TestCase):
             self.assertEqual(len(all_files), 10)
             self.assertEqual(limited, all_files[:3])
 
+    def test_read_image_sizes_parallel_handles_many_images_and_corrupt_files(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths: list[Path] = []
+            for idx in range(36):
+                img_path = root / f"tile_{idx}.png"
+                cv2.imwrite(
+                    str(img_path),
+                    np.full((24 + (idx % 3), 40, 3), 210, dtype=np.uint8),
+                )
+                paths.append(img_path)
+            corrupt = root / "broken.png"
+            corrupt.write_bytes(b"not-an-image")
+            paths.append(corrupt)
+
+            loader = ICDAR2015DatasetLoader()
+            sizes = loader._read_image_sizes(paths, io_workers=4)
+
+        self.assertEqual(len(sizes), 36)
+        self.assertNotIn(corrupt, sizes)
+        self.assertEqual(sizes[paths[0]], (40, 24))
+        self.assertEqual(sizes[paths[1]], (40, 25))
+
 
 class DocumentAugmentorTests(unittest.TestCase):
     def test_resize_with_pad_and_normalize(self) -> None:

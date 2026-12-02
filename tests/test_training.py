@@ -213,6 +213,37 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
         self.assertGreaterEqual(int((labels == 1).sum()), 1)
         self.assertGreaterEqual(int((labels == 0).sum()), 1)
 
+    def test_extract_uint8_patches_parallel_io_matches_single_thread(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            samples = [
+                _write_synthetic_sample(
+                    tmp_root,
+                    f"doc_{idx}",
+                    "TEXT",
+                    BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60),
+                )
+                for idx in range(20)
+            ]
+            builder = TextPatchDatasetBuilder()
+            seq_x, seq_y = builder.extract_uint8_patches(
+                samples=samples,
+                patch_size=(32, 64),
+                negatives_per_image=1,
+                seed=11,
+                io_workers=1,
+            )
+            par_x, par_y = builder.extract_uint8_patches(
+                samples=samples,
+                patch_size=(32, 64),
+                negatives_per_image=1,
+                seed=11,
+                io_workers=4,
+            )
+
+        self.assertTrue(np.array_equal(seq_x, par_x))
+        self.assertTrue(np.array_equal(seq_y, par_y))
+
     def test_save_history_csv_writes_expected_columns_and_rows(self) -> None:
         history = [
             EpochMetrics(
