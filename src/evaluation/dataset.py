@@ -1,7 +1,8 @@
 import csv
 import json
+import os
 import random
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
@@ -540,11 +541,12 @@ class ICDAR2015DatasetLoader:
         max_samples: int | None,
         seed: int,
     ) -> list[DatasetSample]:
-        image_files = sorted(
-            path
-            for path in root.rglob("*")
-            if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS
+        collect_limit = (
+            max_samples
+            if max_samples is None or max_samples <= 1
+            else min(max_samples * 2, max_samples + 10000)
         )
+        image_files = self._collect_image_files_fast(root, limit=collect_limit)
         if not image_files:
             raise FileNotFoundError(f"No word-crop images found under: {root}")
         selected = self._subsample_items(image_files, max_samples, seed)
@@ -587,11 +589,43 @@ class ICDAR2015DatasetLoader:
             )
         return samples
 
+    def _collect_image_files_fast(
+        self,
+        root: Path,
+        limit: int | None = None,
+    ) -> list[Path]:
+        collected: list[Path] = []
+        pending_dirs: deque[Path] = deque([root])
+        while pending_dirs:
+            current = pending_dirs.popleft()
+            try:
+                with os.scandir(current) as entries:
+                    child_dirs: list[Path] = []
+                    child_files: list[Path] = []
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            child_dirs.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            if (
+                                Path(entry.name).suffix.lower()
+                                in self._IMAGE_EXTENSIONS
+                            ):
+                                child_files.append(Path(entry.path))
+                    child_dirs.sort(key=lambda item: item.name)
+                    child_files.sort(key=lambda item: item.name)
+                    for file_path in child_files:
+                        collected.append(file_path)
+                        if limit is not None and len(collected) >= limit:
+                            return collected
+                    pending_dirs.extend(child_dirs)
+            except OSError:
+                continue
+        return collected
+
     def _build_image_index(self, root: Path) -> dict[str, Path]:
         index: dict[str, Path] = {}
-        for path in root.rglob("*"):
-            if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS:
-                index.setdefault(path.name, path)
+        for path in self._collect_image_files_fast(root):
+            index.setdefault(path.name, path)
         return index
 
     def _resolve_manifest_image_path(

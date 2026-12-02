@@ -1,7 +1,9 @@
 import csv
 import importlib.util
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -186,18 +188,25 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
                 BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60),
             )
             builder = TextPatchDatasetBuilder()
-            images_u8, labels = builder.extract_uint8_patches(
-                samples=[sample_a, sample_b],
-                patch_size=(32, 64),
-                roi_padding_px=2,
-                negatives_per_image=2,
-                hard_negatives_per_image=2,
-                max_negative_iou=0.1,
-                max_patches_per_source=4,
-                seed=42,
-                augment_positives=False,
-            )
+            captured = io.StringIO()
+            with redirect_stdout(captured):
+                images_u8, labels = builder.extract_uint8_patches(
+                    samples=[sample_a, sample_b],
+                    patch_size=(32, 64),
+                    roi_padding_px=2,
+                    negatives_per_image=2,
+                    hard_negatives_per_image=2,
+                    max_negative_iou=0.1,
+                    max_patches_per_source=4,
+                    seed=42,
+                    augment_positives=False,
+                    progress_interval=1,
+                    progress_label="train",
+                )
 
+        output = captured.getvalue()
+        self.assertIn("[train] Processed 1/2 images", output)
+        self.assertIn("[train] Ready: 4 patches", output)
         self.assertEqual(images_u8.dtype, np.uint8)
         self.assertEqual(images_u8.shape, (4, 1, 32, 64))
         self.assertEqual(labels.shape, (4,))

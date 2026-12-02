@@ -320,6 +320,24 @@ class ICDAR2015DatasetLoaderTests(unittest.TestCase):
             self.assertEqual(crop_samples[0].annotations[0].box.width, 64)
             self.assertEqual(crop_samples[0].annotations[0].box.height, 32)
 
+    def test_collect_image_files_fast_respects_early_stop_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sub in ("a", "b"):
+                sub_dir = root / sub
+                sub_dir.mkdir(parents=True)
+                for idx in range(5):
+                    (sub_dir / f"img_{idx}.jpg").write_bytes(b"fake")
+                (sub_dir / "note.txt").write_text("ignore", encoding="utf-8")
+
+            loader = ICDAR2015DatasetLoader()
+            limited = loader._collect_image_files_fast(root, limit=3)
+            all_files = loader._collect_image_files_fast(root, limit=None)
+
+            self.assertEqual(len(limited), 3)
+            self.assertEqual(len(all_files), 10)
+            self.assertEqual(limited, all_files[:3])
+
 
 class DocumentAugmentorTests(unittest.TestCase):
     def test_resize_with_pad_and_normalize(self) -> None:

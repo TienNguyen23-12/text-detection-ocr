@@ -224,13 +224,16 @@ class TextPatchDatasetBuilder:
         hard_negatives_per_image: int = 0,
         max_patches_per_source: int | None = None,
         skip_unreadable: bool = True,
+        progress_interval: int = 5000,
+        progress_label: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         rng = random.Random(seed)
         patch_images: list[np.ndarray] = []
         patch_labels: list[int] = []
         source_counts: dict[str, int] = {}
+        total_samples = len(samples)
 
-        for sample in samples:
+        for sample_idx, sample in enumerate(samples, start=1):
             source_used = source_counts.get(sample.source, 0)
             if (
                 max_patches_per_source is not None
@@ -308,14 +311,34 @@ class TextPatchDatasetBuilder:
                 added_from_sample += 1
 
             source_counts[sample.source] = source_used + added_from_sample
+            if (
+                progress_label is not None
+                and progress_interval > 0
+                and sample_idx % progress_interval == 0
+            ):
+                print(
+                    f"[{progress_label}] Processed {sample_idx}/{total_samples} images "
+                    f"-> {len(patch_labels)} patches",
+                    flush=True,
+                )
 
         if not patch_images:
             empty_shape = (0, 1, patch_size[0], patch_size[1])
             return np.empty(empty_shape, dtype=np.uint8), np.empty((0,), dtype=np.int64)
 
+        labels_array = np.asarray(patch_labels, dtype=np.int64)
+        if progress_label is not None:
+            pos_count = int((labels_array == 1).sum())
+            neg_count = int((labels_array == 0).sum())
+            print(
+                f"[{progress_label}] Ready: {len(labels_array)} patches "
+                f"(pos={pos_count}, neg={neg_count}) from {source_counts}",
+                flush=True,
+            )
+
         return (
             np.stack(patch_images, axis=0).astype(np.uint8),
-            np.asarray(patch_labels, dtype=np.int64),
+            labels_array,
         )
 
     def _augment_positive_roi(self, roi: np.ndarray, rng: random.Random) -> np.ndarray:
@@ -508,6 +531,8 @@ class TextRegionCNNTrainer:
             seed=self._config.seed,
             augment_positives=self._config.augment_train,
             skip_unreadable=True,
+            progress_interval=5000,
+            progress_label="train",
         )
         if len(train_labels) == 0:
             raise ValueError("No training patches extracted from train_samples")
@@ -528,6 +553,8 @@ class TextRegionCNNTrainer:
             seed=self._config.seed + 1,
             augment_positives=False,
             skip_unreadable=True,
+            progress_interval=5000,
+            progress_label="val",
         )
 
         train_loader = self._build_uint8_loader(
@@ -794,7 +821,12 @@ def main(argv: list[str] | None = None) -> int:
         else Path(config.get("paths", {}).get("output_dir", "outputs"))
     )
 
-    train_samples, val_samples, _ = load_dataset_splits_from_config(config)
+    train_samples, val_samples, test_samples = load_dataset_splits_from_config(config)
+    print(
+        f"Loaded splits: train={len(train_samples)}, "
+        f"val={len(val_samples)}, test={len(test_samples)}",
+        flush=True,
+    )
     trainer = TextRegionCNNTrainer(config=TrainingConfig.from_config_dict(config))
     summary = trainer.train(
         train_samples=train_samples,
