@@ -1,0 +1,187 @@
+import csv
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from src.core.interfaces import BaseEvaluator, BaseTextDetector, BaseTextRecognizer
+from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
+from src.evaluation.ablation import AblationExperimentResult, AblationRunner
+from src.preprocessing import ClaheContrastPreprocessor, MedianDenoisePreprocessor
+
+
+class StubTextDetector(BaseTextDetector):
+    @property
+    def name(self) -> str:
+        return "stub_detector"
+
+    def detect(self, image: np.ndarray) -> list[BoundingBox]:
+        height, width = image.shape[:2]
+        return [
+            BoundingBox(
+                x_min=10,
+                y_min=10,
+                x_max=max(20, width - 10),
+                y_max=max(20, height - 10),
+                confidence=0.95,
+            )
+        ]
+
+
+class StubTextRecognizer(BaseTextRecognizer):
+    @property
+    def name(self) -> str:
+        return "stub_recognizer"
+
+    def recognize(self, roi_image: np.ndarray) -> tuple[str, float]:
+        return (
+            ("HCMUTE", 0.92)
+            if roi_image.size > 0 and roi_image.dtype == np.uint8
+            else ("", 0.1)
+        )
+
+
+class StubEvaluator(BaseEvaluator):
+    @property
+    def name(self) -> str:
+        return "stub_evaluator"
+
+    def evaluate(
+        self,
+        predictions: list[list[RecognizedText]],
+        ground_truths: list[list[RecognizedText]],
+        latencies_ms: list[float],
+    ) -> EvaluationMetrics:
+        matched = sum(
+            1
+            for pred_list, gt_list in zip(predictions, ground_truths, strict=True)
+            if pred_list and gt_list and pred_list[0].text == gt_list[0].text
+        )
+        total = max(1, len(ground_truths))
+        ratio = matched / total
+        avg_ms = max(0.001, sum(latencies_ms) / max(1, len(latencies_ms)))
+        return EvaluationMetrics(
+            precision=ratio,
+            recall=ratio,
+            f1_score=ratio,
+            mean_iou=0.85,
+            word_accuracy=ratio,
+            character_error_rate=1.0 - ratio,
+            fps=1000.0 / avg_ms,
+            mean_average_precision=ratio,
+            word_error_rate=1.0 - ratio,
+        )
+
+
+class AblationRunnerTests(unittest.TestCase):
+    def _create_sample_batch(
+        self,
+    ) -> tuple[list[np.ndarray], list[list[RecognizedText]]]:
+        image = np.full((64, 160, 3), 230, dtype=np.uint8)
+        cv2.putText(
+            image,
+            "HCMUTE",
+            (16, 44),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.0,
+            (25, 25, 25),
+            2,
+        )
+        gt = [
+            RecognizedText(
+                box=BoundingBox(x_min=10, y_min=10, x_max=150, y_max=54),
+                text="HCMUTE",
+                confidence=1.0,
+            )
+        ]
+        return [image], [gt]
+
+    def _create_runner(self) -> AblationRunner:
+        return AblationRunner(
+            detector=StubTextDetector(),
+            recognizer=StubTextRecognizer(),
+            evaluator=StubEvaluator(),
+        )
+
+    def test_run_ablation_covers_default_dip_variants(self) -> None:
+        runner = self._create_runner()
+        images, ground_truths = self._create_sample_batch()
+
+        results = runner.run_ablation(images, ground_truths)
+        expected_variants = set(runner.build_default_ablation_configs().keys())
+
+        self.assertEqual(len(results), len(expected_variants))
+        self.assertEqual({item.variant_name for item in results}, expected_variants)
+        for item in results:
+            self.assertIsInstance(item, AblationExperimentResult)
+            self.assertEqual(item.experiment_type, "ablation")
+            self.assertEqual(item.condition_name, "clean")
+            self.assertGreaterEqual(item.avg_latency_ms, 0.0)
+            self.assertAlmostEqual(item.metrics.f1_score, 1.0)
+
+    def test_run_robustness_evaluates_all_six_degradation_conditions(self) -> None:
+        runner = self._create_runner()
+        images, ground_truths = self._create_sample_batch()
+        custom_configs = {
+            "no_preprocessing": [],
+            "median_clahe": [
+                MedianDenoisePreprocessor(kernel_size=3),
+                ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(4, 4)),
+            ],
+        }
+
+        results = runner.run_robustness(
+            images,
+            ground_truths,
+            configs=custom_configs,
+            seed=7,
+        )
+        expected_conditions = {
+            "clean",
+            "salt_pepper",
+            "gaussian_noise",
+            "motion_blur",
+            "low_light",
+            "rotated",
+        }
+        self.assertEqual(len(results), len(expected_conditions) * len(custom_configs))
+        self.assertEqual({item.condition_name for item in results}, expected_conditions)
+        self.assertTrue(all(item.experiment_type == "robustness" for item in results))
+
+    def test_export_csv_writes_expected_headers_and_rows(self) -> None:
+        runner = self._create_runner()
+        images, ground_truths = self._create_sample_batch()
+        results = runner.run_ablation(
+            images,
+            ground_truths,
+            configs={"no_preprocessing": []},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = runner.export_csv(results, Path(tmp) / "ablation.csv")
+            self.assertTrue(csv_path.is_file())
+            with csv_path.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle))
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            rows[0][0:3], ["experiment_type", "variant_name", "condition_name"]
+        )
+        self.assertEqual(rows[1][0:3], ["ablation", "no_preprocessing", "clean"])
+
+    def test_rejects_empty_or_mismatched_inputs(self) -> None:
+        runner = self._create_runner()
+        images, ground_truths = self._create_sample_batch()
+
+        with self.assertRaises(ValueError):
+            runner.run_ablation([], [])
+        with self.assertRaises(ValueError):
+            runner.run_ablation(images, [])
+        with self.assertRaises(ValueError):
+            runner.run_robustness([np.array([], dtype=np.uint8)], ground_truths)
+
+
+if __name__ == "__main__":
+    unittest.main()
