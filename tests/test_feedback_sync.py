@@ -7,7 +7,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.core.models import BoundingBox, PipelineResult, RecognizedText
+from src.core.models import (
+    BoundingBox,
+    PipelineResult,
+    PipelineStageArtifact,
+    RecognizedText,
+)
 from src.evaluation.dataset import ICDAR2015DatasetLoader
 from src.pipeline.feedback_sync import (
     CommandResult,
@@ -142,6 +147,55 @@ class FeedbackDatasetStoreTests(unittest.TestCase):
             payload = json.loads(metadata_path.read_text(encoding="utf-8"))
             self.assertEqual(payload["id"], "tien/ocr-feedback-dataset")
             self.assertEqual(payload["title"], "OCR Feedback")
+
+    def test_save_pipeline_result_uses_preprocessed_image_when_deskew_rotated(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = FeedbackDatasetStore(Path(tmp_dir) / "feedback_dataset")
+            source = np.full((120, 240, 3), 240, dtype=np.uint8)
+            deskewed = np.full((120, 240, 3), 25, dtype=np.uint8)
+            detection = RecognizedText(
+                box=BoundingBox(x_min=20, y_min=35, x_max=160, y_max=75),
+                text="DESKEWED",
+                confidence=0.95,
+            )
+            rotated_result = PipelineResult(
+                source_image=source,
+                preprocessed_image=deskewed,
+                detections=[detection],
+                artifacts=[
+                    PipelineStageArtifact(stage_name="preprocess:clahe", image=source),
+                    PipelineStageArtifact(
+                        stage_name="preprocess:deskew", image=deskewed
+                    ),
+                ],
+                elapsed_ms=8.0,
+            )
+
+            record = store.save_pipeline_result(
+                rotated_result, min_confidence=0.5, sample_id="skewed_1"
+            )
+            saved = cv2.imread(str(record.image_path))
+            self.assertIsNotNone(saved)
+            self.assertLess(float(saved.mean()), 60.0)
+
+            noop_result = PipelineResult(
+                source_image=source,
+                preprocessed_image=deskewed,
+                detections=[detection],
+                artifacts=[
+                    PipelineStageArtifact(stage_name="preprocess:clahe", image=source),
+                    PipelineStageArtifact(stage_name="preprocess:deskew", image=source),
+                ],
+                elapsed_ms=8.0,
+            )
+            noop_record = store.save_pipeline_result(
+                noop_result, min_confidence=0.5, sample_id="upright_1"
+            )
+            noop_saved = cv2.imread(str(noop_record.image_path))
+            self.assertIsNotNone(noop_saved)
+            self.assertGreater(float(noop_saved.mean()), 200.0)
 
 
 class FeedbackRetrainWorkflowTests(unittest.TestCase):
@@ -522,6 +576,44 @@ class FeedbackRetrainWorkflowTests(unittest.TestCase):
             )
             self.assertFalse(timeout_res.succeeded)
             self.assertIn("Timed out", timeout_res.message)
+
+    def test_wait_and_pull_weights_stops_early_when_cancelled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            runner = _FakeCommandRunner(
+                [
+                    CommandResult(
+                        returncode=0,
+                        stdout=(
+                            "tiennguyen2312/xlas-hcm-ute has status "
+                            '"KernelWorkerStatus.RUNNING"'
+                        ),
+                        stderr="",
+                    )
+                ]
+            )
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback_dataset",
+                kernel_slug="tiennguyen2312/xlas-hcm-ute",
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=runner),
+            )
+            stop_flag = {"cancelled": False}
+
+            def _cancel_on_sleep(_duration: float) -> None:
+                stop_flag["cancelled"] = True
+
+            result = workflow.wait_and_pull_weights(
+                poll_interval_seconds=30.0,
+                timeout_seconds=120.0,
+                sleep_fn=_cancel_on_sleep,
+                should_stop=lambda: stop_flag["cancelled"],
+            )
+            self.assertFalse(result.succeeded)
+            self.assertIn("Cancelled", result.message)
+            self.assertEqual(len(runner.commands), 1)
 
     def test_flush_pending_on_exit_skips_empty_and_pushes_remainder(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

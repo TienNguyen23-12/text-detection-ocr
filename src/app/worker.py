@@ -30,11 +30,9 @@ from src.pipeline.feedback_sync import (
 )
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
-    AdaptiveMedianDenoisePreprocessor,
+    AdaptiveBlurSharpnessPreprocessor,
     ClaheContrastPreprocessor,
     DeskewPreprocessor,
-    MorphologyCleanupPreprocessor,
-    OtsuThresholdPreprocessor,
     UnsharpMaskPreprocessor,
 )
 from src.recognition import CharacterCNNRecognizer, TesseractTextRecognizer
@@ -209,17 +207,14 @@ class PipelineFactory:
 
     def build_dip_preprocessors(self) -> list[BasePreprocessor]:
         return [
-            AdaptiveMedianDenoisePreprocessor(max_kernel_size=7),
+            AdaptiveBlurSharpnessPreprocessor(),
             ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
-            UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.0),
+            UnsharpMaskPreprocessor(sigma=1.0, weight_k=0.8),
             DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
         ]
 
     def build_roi_preprocessors(self) -> list[BasePreprocessor]:
-        return [
-            OtsuThresholdPreprocessor(invert=False),
-            MorphologyCleanupPreprocessor(operation="close", kernel_size=(3, 3)),
-        ]
+        return []
 
     def build_recognizer(
         self,
@@ -260,7 +255,22 @@ class PipelineFactory:
                 if cnn_weights_path is not None
                 else self.find_default_cnn_weights()
             )
-            return HybridCNNTextDetector(weights_path=resolved_weights)
+            proposal_detector = ClassicalMorphologyTextDetector(
+                edge_method="sobel_stretched",
+                morph_kernel_size=(15, 1),
+                open_kernel_size=(2, 2),
+                min_width=16,
+                min_height=8,
+                min_area=100,
+                max_area_ratio=0.35,
+                max_aspect_ratio=40.0,
+                suppress_border_lines=True,
+            )
+            return HybridCNNTextDetector(
+                proposal_detector=proposal_detector,
+                weights_path=resolved_weights,
+                confidence_threshold=0.45,
+            )
         if detector_kind == "opencv_east":
             resolved_east = (
                 east_model_path
@@ -336,6 +346,7 @@ class PipelineWorker(_ThreadBase):
         super().__init__(parent)
         self._pipeline = pipeline
         self._lock = threading.Lock()
+        self._model_lock = threading.Lock()
         self._image_source: np.ndarray | None = None
         self._stream_source: str | int | None = None
         self._stop_requested = False
@@ -348,7 +359,7 @@ class PipelineWorker(_ThreadBase):
             self._pipeline = pipeline
 
     def reload_detector_weights(self, weights_path: Path) -> bool:
-        with self._lock:
+        with self._lock, self._model_lock:
             detector = self._pipeline._detector
             reload_fn = getattr(detector, "reload_weights", None)
             if callable(reload_fn):
@@ -389,12 +400,23 @@ class PipelineWorker(_ThreadBase):
         try:
             self.status_changed.emit("Đang xử lý ảnh...")
             pipeline = self._get_pipeline()
-            result = pipeline.run(image)
+            with self._model_lock:
+                result = pipeline.run(image)
+            if self._stop_requested or self.isInterruptionRequested():
+                return
             fps = 1000.0 / max(1.0, result.elapsed_ms)
             self.result_ready.emit(result, fps)
             self.status_changed.emit("Đã xử lý xong ảnh.")
         except Exception as exc:
             self.error_occurred.emit(str(exc))
+
+    def _run_stream_inference(
+        self,
+        stream_pipeline: TextDetectionOCRPipeline,
+        frame: np.ndarray,
+    ) -> PipelineResult:
+        with self._model_lock:
+            return stream_pipeline.run(frame)
 
     def _build_stream_pipeline(
         self,
@@ -453,7 +475,11 @@ class PipelineWorker(_ThreadBase):
                     and (now - last_ocr_submit) >= self._ocr_interval_s
                 ):
                     stream_pipeline = self._build_stream_pipeline(self._get_pipeline())
-                    pending_future = executor.submit(stream_pipeline.run, frame.copy())
+                    pending_future = executor.submit(
+                        self._run_stream_inference,
+                        stream_pipeline,
+                        frame.copy(),
+                    )
                     last_ocr_submit = now
 
                 rendered = draw_ocr_overlay(frame, latest_detections)
@@ -506,6 +532,11 @@ class FeedbackSyncWorker(_ThreadBase):
         self._detections_override = detections_override
         self._poll_interval_seconds = poll_interval_seconds
         self._timeout_seconds = timeout_seconds
+        self._stop_event = threading.Event()
+
+    def stop_sync(self) -> None:
+        self._stop_event.set()
+        self.requestInterruption()
 
     def run(self) -> None:
         try:
@@ -525,6 +556,7 @@ class FeedbackSyncWorker(_ThreadBase):
                 poll_interval_seconds=self._poll_interval_seconds,
                 timeout_seconds=self._timeout_seconds,
                 on_status=self._emit_kernel_status,
+                should_stop=self._stop_event.is_set,
             )
             self.weights_ready.emit(sync_result)
         except Exception as exc:

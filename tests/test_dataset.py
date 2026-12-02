@@ -179,6 +179,147 @@ class ICDAR2015DatasetLoaderTests(unittest.TestCase):
             )
             self.assertFalse(funsd_sample.annotations[2].legible)
 
+    def test_load_from_root_supports_textocr_json_manifest_and_max_samples(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_dir = root / "train_val_images" / "train_images"
+            img_dir.mkdir(parents=True)
+            for idx in range(3):
+                cv2.imwrite(
+                    str(img_dir / f"sample_{idx}.jpg"),
+                    np.full((90, 160, 3), 230, dtype=np.uint8),
+                )
+
+            manifest = {
+                "imgs": {
+                    f"id_{idx}": {
+                        "file_name": f"train/sample_{idx}.jpg",
+                        "width": 160,
+                        "height": 90,
+                    }
+                    for idx in range(3)
+                },
+                "anns": {
+                    "a1": {
+                        "image_id": "id_0",
+                        "bbox": [10.0, 20.0, 50.0, 25.0],
+                        "utf8_string": "HELLO",
+                    },
+                    "a2": {
+                        "image_id": "id_0",
+                        "bbox": [70.0, 20.0, 40.0, 20.0],
+                        "utf8_string": ".",
+                        "legibility": "illegible",
+                    },
+                    "a3": {
+                        "image_id": "id_1",
+                        "bbox": [5.0, 5.0, 0.0, 15.0],
+                        "utf8_string": "BAD",
+                    },
+                },
+            }
+            (root / "TextOCR_0.1_train.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+
+            loader = ICDAR2015DatasetLoader()
+            all_samples = loader.load_from_root(root)
+            self.assertEqual(len(all_samples), 3)
+            self.assertEqual(all_samples[0].source, "textocr")
+            self.assertEqual(len(all_samples[0].annotations), 2)
+            self.assertEqual(all_samples[0].annotations[0].transcription, "HELLO")
+            self.assertTrue(all_samples[0].annotations[0].legible)
+            self.assertFalse(all_samples[0].annotations[1].legible)
+            self.assertEqual(len(all_samples[1].annotations), 0)
+
+            capped = loader.load_from_root(root, max_samples=2, seed=7)
+            self.assertEqual(len(capped), 2)
+
+    def test_load_from_root_supports_yolo_cocotext_ctw1500_and_word_crops(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            coco_dir = root / "cocotext" / "data"
+            coco_dir.mkdir(parents=True)
+            cv2.imwrite(
+                str(coco_dir / "0.jpg"),
+                np.full((100, 200, 3), 240, dtype=np.uint8),
+            )
+            (coco_dir / "0.txt").write_text(
+                "0 0.5 0.5 0.4 0.2\n",
+                encoding="utf-8",
+            )
+
+            ctw_img_dir = root / "ctw" / "ctw1500_test_images"
+            ctw_lbl_dir = root / "ctw" / "ctw1500_test_labels"
+            ctw_img_dir.mkdir(parents=True)
+            ctw_lbl_dir.mkdir(parents=True)
+            cv2.imwrite(
+                str(ctw_img_dir / "0001.jpg"),
+                np.full((120, 180, 3), 240, dtype=np.uint8),
+            )
+            ctw_poly = ",".join(
+                str(val)
+                for val in (
+                    10,
+                    20,
+                    30,
+                    20,
+                    50,
+                    20,
+                    70,
+                    20,
+                    70,
+                    50,
+                    50,
+                    50,
+                    30,
+                    50,
+                    10,
+                    50,
+                )
+            )
+            (ctw_lbl_dir / "0001.txt").write_text(
+                f"{ctw_poly},####CURVED\n10,60,80,60,80,85,10,85,100,000\n",
+                encoding="utf-8",
+            )
+
+            crop_dir = root / "crops" / "nested"
+            crop_dir.mkdir(parents=True)
+            for idx in range(4):
+                cv2.imwrite(
+                    str(crop_dir / f"word_{idx}.png"),
+                    np.full((32, 64, 3), 220, dtype=np.uint8),
+                )
+
+            loader = ICDAR2015DatasetLoader()
+            coco_samples = loader.load_from_root(root / "cocotext")
+            self.assertEqual(len(coco_samples), 1)
+            self.assertEqual(coco_samples[0].source, "cocotext")
+            coco_box = coco_samples[0].annotations[0].box
+            self.assertEqual((coco_box.x_min, coco_box.y_min), (60, 40))
+            self.assertEqual((coco_box.x_max, coco_box.y_max), (140, 60))
+
+            ctw_samples = loader.load_from_root(root / "ctw")
+            self.assertEqual(len(ctw_samples), 1)
+            self.assertEqual(len(ctw_samples[0].annotations), 2)
+            self.assertEqual(ctw_samples[0].annotations[0].transcription, "CURVED")
+            self.assertEqual(ctw_samples[0].annotations[1].transcription, "100,000")
+
+            crop_samples = loader.load_from_root(
+                root / "crops",
+                source="synthtext",
+                dataset_format="word_crop",
+                max_samples=2,
+                seed=42,
+            )
+            self.assertEqual(len(crop_samples), 2)
+            self.assertEqual(crop_samples[0].source, "synthtext")
+            self.assertEqual(crop_samples[0].annotations[0].box.width, 64)
+            self.assertEqual(crop_samples[0].annotations[0].box.height, 32)
+
 
 class DocumentAugmentorTests(unittest.TestCase):
     def test_resize_with_pad_and_normalize(self) -> None:

@@ -70,7 +70,11 @@ def _require_pyqt6() -> None:
         raise RuntimeError("PyQt6 is required to launch MainWindow")
 
 
-def load_image_bgr(path: str | Path, max_side: int = 1600) -> np.ndarray | None:
+def load_image_bgr(
+    path: str | Path,
+    max_side: int = 1600,
+    min_side: int = 0,
+) -> np.ndarray | None:
     try:
         with Image.open(path) as handle:
             oriented = ImageOps.exif_transpose(handle).convert("RGB")
@@ -83,6 +87,13 @@ def load_image_bgr(path: str | Path, max_side: int = 1600) -> np.ndarray | None:
                     max(1, round(height * scale)),
                 )
                 oriented = oriented.resize(resized_size, Image.Resampling.LANCZOS)
+            elif min_side > 0 and longest_side < min_side:
+                scale = min_side / float(max(1, longest_side))
+                resized_size = (
+                    max(1, round(width * scale)),
+                    max(1, round(height * scale)),
+                )
+                oriented = oriented.resize(resized_size, Image.Resampling.BICUBIC)
             rgb = np.asarray(oriented, dtype=np.uint8)
             return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     except (OSError, ValueError):
@@ -339,7 +350,7 @@ class MainWindow(_WindowBase):
         else:
             self._worker.set_pipeline(pipeline)
 
-        if self._current_image is not None and not self._worker.isRunning():
+        if self._current_image is not None:
             self.run_on_image(self._current_image)
 
     def _select_cnn_weights(self) -> None:
@@ -375,7 +386,7 @@ class MainWindow(_WindowBase):
         )
         if not selected:
             return
-        image = load_image_bgr(selected, max_side=1600)
+        image = load_image_bgr(selected, max_side=1600, min_side=1200)
         if image is None:
             QMessageBox.warning(self, "Lỗi đọc ảnh", f"Không thể đọc ảnh: {selected}")
             return
@@ -676,6 +687,7 @@ class MainWindow(_WindowBase):
 
     def _stop_feedback_worker(self) -> None:
         if self._feedback_worker is not None and self._feedback_worker.isRunning():
+            self._feedback_worker.stop_sync()
             self._feedback_worker.wait(3000)
 
     def resizeEvent(self, event: Any) -> None:

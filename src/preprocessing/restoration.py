@@ -79,3 +79,44 @@ class WienerDeblurPreprocessor(LuminancePreprocessor):
         if weight_sum > 0.0:
             rotated /= weight_sum
         return rotated
+
+
+class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
+    def __init__(
+        self,
+        blur_laplacian_threshold: float = 180.0,
+        deblur_sigma: float = 1.2,
+        deblur_weight_k: float = 1.4,
+        denoise_kernel_size: int = 3,
+    ) -> None:
+        if blur_laplacian_threshold <= 0.0:
+            raise ValueError("blur_laplacian_threshold must be > 0")
+        if deblur_sigma <= 0.0 or deblur_weight_k <= 0.0:
+            raise ValueError("deblur_sigma and deblur_weight_k must be > 0")
+        if denoise_kernel_size < 3 or denoise_kernel_size % 2 == 0:
+            raise ValueError("denoise_kernel_size must be an odd integer >= 3")
+        self._blur_threshold = blur_laplacian_threshold
+        self._deblur_sigma = deblur_sigma
+        self._deblur_weight_k = deblur_weight_k
+        self._denoise_kernel_size = denoise_kernel_size
+
+    @property
+    def name(self) -> str:
+        return "adaptive_restore"
+
+    def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
+        float_channel = to_float32(channel)
+        laplacian_var = float(cv2.Laplacian(float_channel, cv2.CV_32F).var())
+        if laplacian_var < self._blur_threshold:
+            blurred = cv2.GaussianBlur(
+                float_channel,
+                (5, 5),
+                sigmaX=self._deblur_sigma,
+                sigmaY=self._deblur_sigma,
+                borderType=cv2.BORDER_REFLECT,
+            )
+            sharpened = float_channel + self._deblur_weight_k * (
+                float_channel - blurred
+            )
+            return ensure_uint8(sharpened)
+        return cv2.medianBlur(channel, self._denoise_kernel_size)

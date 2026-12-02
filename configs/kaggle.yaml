@@ -13,6 +13,27 @@ datasets:
   - name: funsd
     format: funsd
     root: /kaggle/input/funsdform-understanding-noisy-scanned-documents
+  - name: textocr
+    format: textocr
+    root: /kaggle/input/textocr-text-extraction-from-images-dataset
+    max_samples: 28000
+  - name: cocotext
+    format: cocotext
+    root: /kaggle/input/cocotext-v20
+    max_samples: 20000
+  - name: ctw1500
+    format: ctw1500
+    root: /kaggle/input/scutctw1500-datasets
+  - name: totaltext
+    format: totaltext
+    root: /kaggle/input/totaltext-yolo
+  - name: iiit5k
+    format: word_crop
+    root: /kaggle/input/iiit5k-words
+  - name: synthtext
+    format: word_crop
+    root: /kaggle/input/synthtext-cropped-for-text-recognition
+    max_samples: 50000
   - name: feedback
     format: icdar
     root: /kaggle/input/ocr-feedback-dataset
@@ -41,8 +62,12 @@ dataset:
   seed: 42
 
 training:
-  epochs: 30
-  batch_size: 32
+  epochs: 25
+  batch_size: 128
   learning_rate: 0.001
   optimizer: adam
   patch_size: [32, 64]
+  negatives_per_image: 4
+  hard_negatives_per_image: 2
+  max_patches_per_source: 150000
+  num_workers: 2

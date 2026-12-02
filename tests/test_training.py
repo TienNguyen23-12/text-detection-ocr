@@ -87,10 +87,14 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(merged["preprocessing"]["clahe_clip_limit"], 2.0)
         self.assertEqual(merged["training"]["epochs"], 5)
         self.assertEqual(merged["training"]["patch_size"], [32, 64])
-        self.assertEqual(len(merged["datasets"]), 4)
+        self.assertEqual(len(merged["datasets"]), 10)
 
         training_cfg = TrainingConfig.from_config_dict(merged)
         self.assertEqual(training_cfg.epochs, 5)
+        self.assertEqual(training_cfg.batch_size, 128)
+        self.assertEqual(training_cfg.hard_negatives_per_image, 2)
+        self.assertEqual(training_cfg.max_patches_per_source, 150000)
+        self.assertEqual(training_cfg.num_workers, 2)
         self.assertEqual(training_cfg.patch_size, (32, 64))
         self.assertEqual(training_cfg.seed, 42)
 
@@ -165,6 +169,40 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
             self.assertEqual(patch_item.image.dtype, np.float32)
             self.assertGreaterEqual(float(patch_item.image.min()), 0.0)
             self.assertLessEqual(float(patch_item.image.max()), 1.0)
+
+    def test_extract_uint8_patches_supports_hard_negatives_and_source_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            sample_a = _write_synthetic_sample(
+                tmp_root,
+                "doc_a",
+                "HCMUTE",
+                BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60),
+            )
+            sample_b = _write_synthetic_sample(
+                tmp_root,
+                "doc_b",
+                "INVOICE",
+                BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60),
+            )
+            builder = TextPatchDatasetBuilder()
+            images_u8, labels = builder.extract_uint8_patches(
+                samples=[sample_a, sample_b],
+                patch_size=(32, 64),
+                roi_padding_px=2,
+                negatives_per_image=2,
+                hard_negatives_per_image=2,
+                max_negative_iou=0.1,
+                max_patches_per_source=4,
+                seed=42,
+                augment_positives=False,
+            )
+
+        self.assertEqual(images_u8.dtype, np.uint8)
+        self.assertEqual(images_u8.shape, (4, 1, 32, 64))
+        self.assertEqual(labels.shape, (4,))
+        self.assertGreaterEqual(int((labels == 1).sum()), 1)
+        self.assertGreaterEqual(int((labels == 0).sum()), 1)
 
     def test_save_history_csv_writes_expected_columns_and_rows(self) -> None:
         history = [

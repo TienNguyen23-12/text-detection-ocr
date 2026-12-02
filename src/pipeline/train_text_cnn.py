@@ -20,10 +20,22 @@ def _require_torch() -> tuple[Any, Any, Any]:
     try:
         import torch
         from torch import nn
-        from torch.utils.data import DataLoader, TensorDataset
+        from torch.utils.data import DataLoader
     except ModuleNotFoundError as exc:
         raise RuntimeError("PyTorch is required for training TextRegionCNN") from exc
-    return torch, nn, (DataLoader, TensorDataset)
+    return torch, nn, DataLoader
+
+
+class Uint8PatchDataset:
+    def __init__(self, images_tensor: Any, labels_tensor: Any) -> None:
+        self._images = images_tensor
+        self._labels = labels_tensor
+
+    def __len__(self) -> int:
+        return int(self._labels.size(0))
+
+    def __getitem__(self, index: int) -> tuple[Any, Any]:
+        return self._images[index].float().div_(255.0), self._labels[index]
 
 
 def _load_pyplot() -> Any:
@@ -84,7 +96,10 @@ class TrainingConfig:
     patch_size: tuple[int, int] = (32, 64)
     roi_padding_px: int = 2
     negatives_per_image: int = 5
+    hard_negatives_per_image: int = 0
     max_negative_iou: float = 0.1
+    max_patches_per_source: int | None = None
+    num_workers: int = 0
     seed: int = 42
     device: str = "auto"
     augment_train: bool = True
@@ -98,8 +113,14 @@ class TrainingConfig:
             raise ValueError("learning_rate must be > 0")
         if self.negatives_per_image < 0:
             raise ValueError("negatives_per_image must be >= 0")
+        if self.hard_negatives_per_image < 0:
+            raise ValueError("hard_negatives_per_image must be >= 0")
         if not 0.0 <= self.max_negative_iou <= 1.0:
             raise ValueError("max_negative_iou must be in [0.0, 1.0]")
+        if self.max_patches_per_source is not None and self.max_patches_per_source <= 0:
+            raise ValueError("max_patches_per_source must be > 0")
+        if self.num_workers < 0:
+            raise ValueError("num_workers must be >= 0")
 
     @classmethod
     def from_config_dict(cls, config: dict[str, Any]) -> "TrainingConfig":
@@ -107,6 +128,8 @@ class TrainingConfig:
         dataset_cfg = config.get("dataset", {})
         raw_patch = training_cfg.get("patch_size", [32, 64])
         patch_size = (int(raw_patch[0]), int(raw_patch[1]))
+        raw_cap = training_cfg.get("max_patches_per_source")
+        max_patches = int(raw_cap) if raw_cap is not None else None
         return cls(
             epochs=int(training_cfg.get("epochs", 30)),
             batch_size=int(training_cfg.get("batch_size", 32)),
@@ -114,7 +137,12 @@ class TrainingConfig:
             patch_size=patch_size,
             roi_padding_px=int(training_cfg.get("roi_padding_px", 2)),
             negatives_per_image=int(training_cfg.get("negatives_per_image", 5)),
+            hard_negatives_per_image=int(
+                training_cfg.get("hard_negatives_per_image", 0)
+            ),
             max_negative_iou=float(training_cfg.get("max_negative_iou", 0.1)),
+            max_patches_per_source=max_patches,
+            num_workers=int(training_cfg.get("num_workers", 0)),
             seed=int(dataset_cfg.get("seed", 42)),
             device=str(training_cfg.get("device", "auto")),
             augment_train=bool(training_cfg.get("augment_train", True)),
@@ -124,6 +152,19 @@ class TrainingConfig:
 class TextPatchDatasetBuilder:
     def __init__(self, augmentor: DocumentAugmentor | None = None) -> None:
         self._augmentor = augmentor if augmentor is not None else DocumentAugmentor()
+
+    def prepare_patch_uint8(
+        self, patch: np.ndarray, patch_size: tuple[int, int]
+    ) -> np.ndarray:
+        validate_image(patch)
+        target_height, target_width = patch_size
+        resized, _, _ = self._augmentor.resize_with_pad(
+            patch,
+            target_width=target_width,
+            target_height=target_height,
+            pad_value=0,
+        )
+        return resized[np.newaxis, :, :].astype(np.uint8)
 
     def prepare_patch_tensor(
         self, patch: np.ndarray, patch_size: tuple[int, int]
@@ -148,37 +189,92 @@ class TextPatchDatasetBuilder:
         max_negative_iou: float = 0.1,
         seed: int = 42,
         augment_positives: bool = False,
+        hard_negatives_per_image: int = 0,
+        max_patches_per_source: int | None = None,
     ) -> list[PatchSample]:
+        images_u8, labels = self.extract_uint8_patches(
+            samples=samples,
+            patch_size=patch_size,
+            roi_padding_px=roi_padding_px,
+            negatives_per_image=negatives_per_image,
+            max_negative_iou=max_negative_iou,
+            seed=seed,
+            augment_positives=augment_positives,
+            hard_negatives_per_image=hard_negatives_per_image,
+            max_patches_per_source=max_patches_per_source,
+            skip_unreadable=False,
+        )
+        return [
+            PatchSample(
+                image=(images_u8[idx].astype(np.float32) / 255.0),
+                label=int(labels[idx]),
+            )
+            for idx in range(len(labels))
+        ]
+
+    def extract_uint8_patches(
+        self,
+        samples: list[DatasetSample],
+        patch_size: tuple[int, int] = (32, 64),
+        roi_padding_px: int = 2,
+        negatives_per_image: int = 5,
+        max_negative_iou: float = 0.1,
+        seed: int = 42,
+        augment_positives: bool = False,
+        hard_negatives_per_image: int = 0,
+        max_patches_per_source: int | None = None,
+        skip_unreadable: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
         rng = random.Random(seed)
-        extracted: list[PatchSample] = []
+        patch_images: list[np.ndarray] = []
+        patch_labels: list[int] = []
+        source_counts: dict[str, int] = {}
 
         for sample in samples:
+            source_used = source_counts.get(sample.source, 0)
+            if (
+                max_patches_per_source is not None
+                and source_used >= max_patches_per_source
+            ):
+                continue
+
             image = cv2.imread(str(sample.image_path))
             if image is None:
+                if skip_unreadable:
+                    continue
                 raise FileNotFoundError(
                     f"Unable to read sample image: {sample.image_path}"
                 )
             gray = to_grayscale(image)
             gt_boxes = [ann.box for ann in sample.annotations]
 
+            remaining_for_source = (
+                max_patches_per_source - source_used
+                if max_patches_per_source is not None
+                else None
+            )
+            added_from_sample = 0
+
             for box in gt_boxes:
+                if (
+                    remaining_for_source is not None
+                    and added_from_sample >= remaining_for_source
+                ):
+                    break
                 roi = crop_bounding_box(gray, box, padding=roi_padding_px)
                 if roi is None:
                     continue
-                extracted.append(
-                    PatchSample(
-                        image=self.prepare_patch_tensor(roi, patch_size),
-                        label=1,
-                    )
-                )
-                if augment_positives:
+                patch_images.append(self.prepare_patch_uint8(roi, patch_size))
+                patch_labels.append(1)
+                added_from_sample += 1
+                if augment_positives and (
+                    remaining_for_source is None
+                    or added_from_sample < remaining_for_source
+                ):
                     augmented = self._augment_positive_roi(roi, rng)
-                    extracted.append(
-                        PatchSample(
-                            image=self.prepare_patch_tensor(augmented, patch_size),
-                            label=1,
-                        )
-                    )
+                    patch_images.append(self.prepare_patch_uint8(augmented, patch_size))
+                    patch_labels.append(1)
+                    added_from_sample += 1
 
             negative_boxes = self._sample_negative_boxes(
                 image_shape=gray.shape[:2],
@@ -187,23 +283,88 @@ class TextPatchDatasetBuilder:
                 max_iou=max_negative_iou,
                 rng=rng,
             )
-            for neg_box in negative_boxes:
-                roi = crop_bounding_box(gray, neg_box, padding=0)
-                if roi is None:
-                    continue
-                extracted.append(
-                    PatchSample(
-                        image=self.prepare_patch_tensor(roi, patch_size),
-                        label=0,
+            if hard_negatives_per_image > 0:
+                negative_boxes.extend(
+                    self._sample_hard_negative_boxes(
+                        gray=gray,
+                        gt_boxes=gt_boxes,
+                        count=hard_negatives_per_image,
+                        max_iou=max_negative_iou,
+                        rng=rng,
                     )
                 )
 
-        return extracted
+            for neg_box in negative_boxes:
+                if (
+                    remaining_for_source is not None
+                    and added_from_sample >= remaining_for_source
+                ):
+                    break
+                roi = crop_bounding_box(gray, neg_box, padding=0)
+                if roi is None:
+                    continue
+                patch_images.append(self.prepare_patch_uint8(roi, patch_size))
+                patch_labels.append(0)
+                added_from_sample += 1
+
+            source_counts[sample.source] = source_used + added_from_sample
+
+        if not patch_images:
+            empty_shape = (0, 1, patch_size[0], patch_size[1])
+            return np.empty(empty_shape, dtype=np.uint8), np.empty((0,), dtype=np.int64)
+
+        return (
+            np.stack(patch_images, axis=0).astype(np.uint8),
+            np.asarray(patch_labels, dtype=np.int64),
+        )
 
     def _augment_positive_roi(self, roi: np.ndarray, rng: random.Random) -> np.ndarray:
         alpha = rng.uniform(0.85, 1.15)
         beta = rng.uniform(-12.0, 12.0)
         return self._augmentor.adjust_brightness_contrast(roi, alpha=alpha, beta=beta)
+
+    def _sample_hard_negative_boxes(
+        self,
+        gray: np.ndarray,
+        gt_boxes: list[BoundingBox],
+        count: int,
+        max_iou: float,
+        rng: random.Random,
+    ) -> list[BoundingBox]:
+        if count <= 0:
+            return []
+        candidates = self._sample_negative_boxes(
+            image_shape=gray.shape[:2],
+            gt_boxes=gt_boxes,
+            count=count * 10,
+            max_iou=max_iou,
+            rng=rng,
+        )
+        if not candidates:
+            return []
+
+        grad_x = cv2.Sobel(
+            gray, cv2.CV_32F, 1, 0, ksize=3, borderType=cv2.BORDER_REFLECT
+        )
+        grad_y = cv2.Sobel(
+            gray, cv2.CV_32F, 0, 1, ksize=3, borderType=cv2.BORDER_REFLECT
+        )
+        energy_map = np.abs(grad_x) + np.abs(grad_y)
+        integral = cv2.integral(energy_map)
+
+        scored: list[tuple[float, BoundingBox]] = []
+        for box in candidates:
+            area = max(1, box.area)
+            box_sum = (
+                integral[box.y_max, box.x_max]
+                - integral[box.y_min, box.x_max]
+                - integral[box.y_max, box.x_min]
+                + integral[box.y_min, box.x_min]
+            )
+            scored.append((float(box_sum / area), box))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [box for _, box in scored[:count]]
 
     def _sample_negative_boxes(
         self,
@@ -324,7 +485,7 @@ class TextRegionCNNTrainer:
         val_samples: list[DatasetSample],
         output_dir: Path,
     ) -> TrainingSummary:
-        torch, nn, (DataLoader, TensorDataset) = _require_torch()
+        torch, nn, loader_cls = _require_torch()
         torch.manual_seed(self._config.seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(self._config.seed)
@@ -336,58 +497,78 @@ class TextRegionCNNTrainer:
         )
         device = torch.device(device_name)
 
-        train_patches = self._patch_builder.extract_patches(
+        train_images, train_labels = self._patch_builder.extract_uint8_patches(
             samples=train_samples,
             patch_size=self._config.patch_size,
             roi_padding_px=self._config.roi_padding_px,
             negatives_per_image=self._config.negatives_per_image,
+            hard_negatives_per_image=self._config.hard_negatives_per_image,
             max_negative_iou=self._config.max_negative_iou,
+            max_patches_per_source=self._config.max_patches_per_source,
             seed=self._config.seed,
             augment_positives=self._config.augment_train,
+            skip_unreadable=True,
         )
-        if not train_patches:
+        if len(train_labels) == 0:
             raise ValueError("No training patches extracted from train_samples")
 
-        val_patches = self._patch_builder.extract_patches(
+        val_cap = (
+            max(1, self._config.max_patches_per_source // 5)
+            if self._config.max_patches_per_source is not None
+            else None
+        )
+        val_images, val_labels = self._patch_builder.extract_uint8_patches(
             samples=val_samples,
             patch_size=self._config.patch_size,
             roi_padding_px=self._config.roi_padding_px,
             negatives_per_image=self._config.negatives_per_image,
+            hard_negatives_per_image=self._config.hard_negatives_per_image,
             max_negative_iou=self._config.max_negative_iou,
+            max_patches_per_source=val_cap,
             seed=self._config.seed + 1,
             augment_positives=False,
+            skip_unreadable=True,
         )
 
-        train_loader = self._build_loader(
-            train_patches,
+        train_loader = self._build_uint8_loader(
+            images_u8=train_images,
+            labels=train_labels,
             batch_size=self._config.batch_size,
             shuffle=True,
+            device=device,
+            num_workers=self._config.num_workers,
             torch_mod=torch,
-            dataset_cls=TensorDataset,
-            loader_cls=DataLoader,
+            loader_cls=loader_cls,
         )
         val_loader = (
-            self._build_loader(
-                val_patches,
+            self._build_uint8_loader(
+                images_u8=val_images,
+                labels=val_labels,
                 batch_size=self._config.batch_size,
                 shuffle=False,
+                device=device,
+                num_workers=self._config.num_workers,
                 torch_mod=torch,
-                dataset_cls=TensorDataset,
-                loader_cls=DataLoader,
+                loader_cls=loader_cls,
             )
-            if val_patches
+            if len(val_labels) > 0
             else None
         )
 
-        model = (
+        base_model = (
             self._model
             if self._model is not None
             else TextRegionCNN(input_size=self._config.patch_size)
         )
-        model.to(device)
+        base_model.to(device)
+        train_model: Any = base_model
+        if device.type == "cuda" and torch.cuda.device_count() > 1:
+            train_model = nn.DataParallel(base_model)
 
         criterion = nn.CrossEntropyLoss()
-        optimizer = torch.optim.Adam(model.parameters(), lr=self._config.learning_rate)
+        optimizer = torch.optim.Adam(
+            base_model.parameters(), lr=self._config.learning_rate
+        )
 
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -399,11 +580,11 @@ class TextRegionCNNTrainer:
 
         for epoch in range(1, self._config.epochs + 1):
             train_loss, train_acc = self._run_epoch(
-                model, train_loader, criterion, optimizer, device, torch
+                train_model, train_loader, criterion, optimizer, device, torch
             )
             if val_loader is not None:
                 val_loss, val_acc = self._run_epoch(
-                    model, val_loader, criterion, None, device, torch
+                    train_model, val_loader, criterion, None, device, torch
                 )
             else:
                 val_loss, val_acc = train_loss, train_acc
@@ -417,12 +598,18 @@ class TextRegionCNNTrainer:
                     val_accuracy=val_acc,
                 )
             )
+            print(
+                f"Epoch {epoch:02d}/{self._config.epochs:02d} | "
+                f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} | "
+                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f}",
+                flush=True,
+            )
             if val_acc >= best_val_acc:
                 best_val_acc = val_acc
                 best_epoch = epoch
                 torch.save(
                     {
-                        "model_state_dict": model.state_dict(),
+                        "model_state_dict": base_model.state_dict(),
                         "epoch": epoch,
                         "val_accuracy": val_acc,
                         "patch_size": list(self._config.patch_size),
@@ -441,23 +628,25 @@ class TextRegionCNNTrainer:
             history=history,
         )
 
-    def _build_loader(
+    def _build_uint8_loader(
         self,
-        patches: list[PatchSample],
+        images_u8: np.ndarray,
+        labels: np.ndarray,
         batch_size: int,
         shuffle: bool,
+        device: Any,
+        num_workers: int,
         torch_mod: Any,
-        dataset_cls: Any,
         loader_cls: Any,
     ) -> Any:
-        images = np.stack([item.image for item in patches], axis=0).astype(np.float32)
-        labels = np.array([item.label for item in patches], dtype=np.int64)
-        tensor_x = torch_mod.from_numpy(images)
+        tensor_x = torch_mod.from_numpy(images_u8)
         tensor_y = torch_mod.from_numpy(labels)
         return loader_cls(
-            dataset_cls(tensor_x, tensor_y),
+            Uint8PatchDataset(tensor_x, tensor_y),
             batch_size=batch_size,
             shuffle=shuffle,
+            num_workers=num_workers,
+            pin_memory=(device.type == "cuda"),
         )
 
     def _run_epoch(
@@ -502,13 +691,24 @@ def load_dataset_splits_from_config(
 ) -> tuple[list[DatasetSample], list[DatasetSample], list[DatasetSample]]:
     loader = ICDAR2015DatasetLoader()
     raw_sources = config.get("datasets", [])
+    dataset_cfg = config.get("dataset", {})
+    seed = int(dataset_cfg.get("seed", 42))
+
     split_sources: list[tuple[str, Path]] = []
     train_only_sources: list[tuple[str, Path]] = []
+    max_samples_by_source: dict[str, int] = {}
+    format_by_source: dict[str, str] = {}
+
     for entry in raw_sources:
         root_path = Path(entry["root"])
         if not root_path.exists():
             continue
-        source_pair = (str(entry["name"]), root_path)
+        source_name = str(entry["name"])
+        source_pair = (source_name, root_path)
+        if entry.get("max_samples") is not None:
+            max_samples_by_source[source_name] = int(entry["max_samples"])
+        if entry.get("format") is not None:
+            format_by_source[source_name] = str(entry["format"])
         if bool(entry.get("train_only", False)):
             train_only_sources.append(source_pair)
         else:
@@ -522,21 +722,31 @@ def load_dataset_splits_from_config(
     test_samples: list[DatasetSample] = []
 
     if split_sources:
-        samples = loader.load_multiple(split_sources)
-        dataset_cfg = config.get("dataset", {})
+        samples = loader.load_multiple(
+            split_sources,
+            max_samples_by_source=max_samples_by_source or None,
+            format_by_source=format_by_source or None,
+            seed=seed,
+        )
         assigned = loader.split_samples(
             samples,
             train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
             val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
             test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
-            seed=int(dataset_cfg.get("seed", 42)),
+            seed=seed,
         )
         train_samples = [item for item in assigned if item.split == "train"]
         val_samples = [item for item in assigned if item.split == "val"]
         test_samples = [item for item in assigned if item.split == "test"]
 
     if train_only_sources:
-        extra_samples = loader.load_multiple(train_only_sources, split="train")
+        extra_samples = loader.load_multiple(
+            train_only_sources,
+            split="train",
+            max_samples_by_source=max_samples_by_source or None,
+            format_by_source=format_by_source or None,
+            seed=seed + 1000,
+        )
         train_samples.extend(replace(item, split="train") for item in extra_samples)
 
     return train_samples, val_samples, test_samples

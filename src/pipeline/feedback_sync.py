@@ -289,12 +289,31 @@ class FeedbackDatasetStore:
             if detections_override is not None
             else result.detections
         )
+        aligned_image = self._select_aligned_image(result)
         return self.save_verified_sample(
-            image=result.source_image,
+            image=aligned_image,
             detections=detections,
             min_confidence=min_confidence,
             sample_id=sample_id,
         )
+
+    def _select_aligned_image(self, result: PipelineResult) -> np.ndarray:
+        if result.preprocessed_image.shape[:2] != result.source_image.shape[:2]:
+            return result.preprocessed_image
+        preprocess_stages = [
+            item
+            for item in result.artifacts
+            if item.stage_name.startswith("preprocess:")
+        ]
+        for idx, stage in enumerate(preprocess_stages):
+            if stage.stage_name != "preprocess:deskew":
+                continue
+            prev_image = (
+                result.source_image if idx == 0 else preprocess_stages[idx - 1].image
+            )
+            if not np.array_equal(prev_image, stage.image):
+                return result.preprocessed_image
+        return result.source_image
 
     def save_verified_sample(
         self,
@@ -835,6 +854,7 @@ class FeedbackRetrainWorkflow:
         timeout_seconds: float = 1800.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         on_status: Callable[[KernelStatusResult], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> SyncActionResult:
         if poll_interval_seconds < 0.0:
             raise ValueError("poll_interval_seconds must be >= 0")
@@ -843,6 +863,12 @@ class FeedbackRetrainWorkflow:
 
         elapsed = 0.0
         while True:
+            if should_stop is not None and should_stop():
+                return SyncActionResult(
+                    action="wait_and_pull",
+                    succeeded=False,
+                    message="Cancelled waiting for Kaggle training",
+                )
             status_result = self.check_training_status()
             if on_status is not None:
                 on_status(status_result)
@@ -875,8 +901,31 @@ class FeedbackRetrainWorkflow:
                 )
             sleep_step = min(poll_interval_seconds, max(0.0, timeout_seconds - elapsed))
             if sleep_step > 0.0:
-                sleep_fn(sleep_step)
+                if self._sleep_interruptibly(sleep_step, sleep_fn, should_stop):
+                    return SyncActionResult(
+                        action="wait_and_pull",
+                        succeeded=False,
+                        message="Cancelled waiting for Kaggle training",
+                    )
             elapsed += max(sleep_step, poll_interval_seconds, 1.0)
+
+    def _sleep_interruptibly(
+        self,
+        duration: float,
+        sleep_fn: Callable[[float], None],
+        should_stop: Callable[[], bool] | None,
+    ) -> bool:
+        if should_stop is None or sleep_fn is not time.sleep:
+            sleep_fn(duration)
+            return bool(should_stop()) if should_stop is not None else False
+        remaining = duration
+        while remaining > 0.0:
+            if should_stop():
+                return True
+            chunk = min(0.25, remaining)
+            sleep_fn(chunk)
+            remaining -= chunk
+        return should_stop()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

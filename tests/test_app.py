@@ -12,6 +12,7 @@ from PIL import Image
 
 from src.app.qt_app import MainWindow, load_image_bgr, ndarray_to_qimage
 from src.app.worker import (
+    FeedbackSyncWorker,
     PipelineFactory,
     PipelineWorker,
     SafeRecognizerWrapper,
@@ -122,6 +123,12 @@ class PipelineFactoryAndHelperTests(unittest.TestCase):
             self.assertEqual(loaded.dtype, np.uint8)
             self.assertIsNone(load_image_bgr(Path(tmp) / "missing.jpg"))
 
+            small_path = Path(tmp) / "small_invoice.jpg"
+            Image.new("RGB", (510, 660), color=(255, 255, 255)).save(small_path)
+            upscaled = load_image_bgr(small_path, max_side=1600, min_side=1200)
+            self.assertIsNotNone(upscaled)
+            self.assertEqual(max(upscaled.shape[:2]), 1200)
+
     def test_resize_frame_for_stream_and_top_k_detector_limit(self) -> None:
         wide = np.zeros((720, 1280, 3), dtype=np.uint8)
         resized = resize_frame_for_stream(wide, max_width=640)
@@ -159,6 +166,20 @@ class PipelineFactoryAndHelperTests(unittest.TestCase):
             recognizer_kind="character_cnn",
         )
         self.assertIsNotNone(pipeline)
+
+        wide_banner = np.full((180, 960, 3), 230, dtype=np.uint8)
+        cv2.putText(
+            wide_banner,
+            "OFFICIAL SCORE CERTIFICATE",
+            (180, 95),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.0,
+            (20, 20, 20),
+            3,
+        )
+        boxes = pipeline._detector.detect(wide_banner)
+        self.assertEqual(len(boxes), 1)
+        self.assertGreater(boxes[0].width, 350)
 
     def test_safe_recognizer_wrapper_falls_back_gracefully(self) -> None:
         wrapped = SafeRecognizerWrapper(
@@ -338,6 +359,40 @@ class PyQt6AppTests(unittest.TestCase):
         self.assertEqual(detector.reloaded_paths, [weights_file])
         self.assertEqual(window._cnn_weights_path, weights_file)
         window.close()
+
+    def test_closing_window_cancels_running_wait_pull_worker(self) -> None:
+        class _RunningStatusRunner:
+            def run(self, command: list[str], cwd: Path | None = None) -> CommandResult:
+                return CommandResult(
+                    returncode=0,
+                    stdout='owner/kernel has status "KernelWorkerStatus.RUNNING"',
+                    stderr="",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback",
+                kernel_slug="owner/kernel",
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(
+                    config=config, runner=_RunningStatusRunner()
+                ),
+            )
+            window = MainWindow(feedback_workflow=workflow)
+            worker = FeedbackSyncWorker(
+                workflow=workflow,
+                action="wait_pull",
+                poll_interval_seconds=30.0,
+                timeout_seconds=300.0,
+                parent=window,
+            )
+            window._start_feedback_worker(worker)
+            self._app.processEvents()
+            window.close()
+            self.assertFalse(worker.isRunning())
 
 
 if __name__ == "__main__":
