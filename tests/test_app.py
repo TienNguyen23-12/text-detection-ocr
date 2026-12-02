@@ -26,6 +26,15 @@ from src.core.models import (
     PipelineStageArtifact,
     RecognizedText,
 )
+from src.pipeline.feedback_sync import (
+    CommandResult,
+    FeedbackDatasetStore,
+    FeedbackRetrainWorkflow,
+    KaggleSyncClient,
+    KaggleSyncConfig,
+    SyncActionResult,
+)
+from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 
 HAS_PYQT6 = importlib.util.find_spec("PyQt6") is not None
 HAS_TORCH = importlib.util.find_spec("torch") is not None
@@ -75,6 +84,30 @@ class ManyBoxDetector(BaseTextDetector):
             )
             for idx in range(10)
         ]
+
+
+class ReloadableStubDetector(BaseTextDetector):
+    def __init__(self) -> None:
+        self.reloaded_paths: list[Path] = []
+
+    @property
+    def name(self) -> str:
+        return "reloadable_stub"
+
+    def detect(self, image: np.ndarray) -> list[BoundingBox]:
+        return []
+
+    def reload_weights(self, weights_path: str | Path) -> None:
+        self.reloaded_paths.append(Path(weights_path))
+
+
+class FakeSyncRunner:
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+
+    def run(self, command: list[str], cwd: Path | None = None) -> CommandResult:
+        self.commands.append(list(command))
+        return CommandResult(returncode=0, stdout="ok", stderr="")
 
 
 class PipelineFactoryAndHelperTests(unittest.TestCase):
@@ -229,6 +262,81 @@ class PyQt6AppTests(unittest.TestCase):
         self.assertIn("24.5", window.fps_label.text())
         self.assertIsNotNone(window.preview_label.pixmap())
         self.assertGreaterEqual(window._stages_layout.count(), 3)
+        window.close()
+
+    def test_main_window_saves_edited_feedback_and_flushes_on_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = FakeSyncRunner()
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback",
+                dataset_slug="owner/ocr-feedback",
+                batch_sync_threshold=10,
+                auto_push_dataset=True,
+                auto_trigger_training=False,
+            )
+            store = FeedbackDatasetStore(config.dataset_dir)
+            client = KaggleSyncClient(config=config, runner=runner)
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                store=store,
+                kaggle_client=client,
+            )
+
+            window = MainWindow(feedback_workflow=workflow)
+            image = self._build_document_image()
+            sample_result = PipelineResult(
+                source_image=image,
+                preprocessed_image=image,
+                detections=[
+                    RecognizedText(
+                        box=BoundingBox(x_min=8, y_min=10, x_max=150, y_max=60),
+                        text="WRONG",
+                        confidence=0.35,
+                    )
+                ],
+                artifacts=[],
+                elapsed_ms=12.0,
+            )
+            window._current_image = image
+            window._on_result_ready(sample_result, 30.0)
+            window.results_table.item(0, 1).setText("HCMUTE OCR")
+
+            window._save_feedback_sample()
+            self.assertIsNotNone(window._feedback_worker)
+            self.assertTrue(window._feedback_worker.wait(5000))
+            self._app.processEvents()
+
+            self.assertEqual(store.count_samples(), 1)
+            self.assertIn("1/10", window.feedback_status_label.text())
+            gt_files = list((config.dataset_dir / "gt").glob("gt_*.txt"))
+            self.assertEqual(len(gt_files), 1)
+            self.assertIn("HCMUTE OCR", gt_files[0].read_text(encoding="utf-8"))
+
+            window.close()
+            self.assertGreaterEqual(len(runner.commands), 1)
+
+    def test_weights_ready_hot_reloads_detector_weights(self) -> None:
+        detector = ReloadableStubDetector()
+        pipeline = TextDetectionOCRPipeline(
+            preprocessors=[],
+            detector=detector,
+            recognizer=ConstantRecognizer(),
+        )
+        window = MainWindow(feedback_workflow=None)
+        window._worker.set_pipeline(pipeline)
+
+        weights_file = Path("outputs/best_text_cnn.pth")
+        window._on_weights_ready(
+            SyncActionResult(
+                action="pull_weights",
+                succeeded=True,
+                message="ok",
+                artifact_path=weights_file,
+            )
+        )
+        self.assertEqual(detector.reloaded_paths, [weights_file])
+        self.assertEqual(window._cnn_weights_path, weights_file)
         window.close()
 
 

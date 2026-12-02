@@ -22,6 +22,12 @@ from src.detection import (
     HybridCNNTextDetector,
     OpenCVEastTextDetector,
 )
+from src.pipeline.config_loader import load_merged_config
+from src.pipeline.feedback_sync import (
+    FeedbackRetrainWorkflow,
+    KaggleSyncConfig,
+    KernelStatusResult,
+)
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
     AdaptiveMedianDenoisePreprocessor,
@@ -341,6 +347,15 @@ class PipelineWorker(_ThreadBase):
         with self._lock:
             self._pipeline = pipeline
 
+    def reload_detector_weights(self, weights_path: Path) -> bool:
+        with self._lock:
+            detector = self._pipeline._detector
+            reload_fn = getattr(detector, "reload_weights", None)
+            if callable(reload_fn):
+                reload_fn(weights_path)
+                return True
+            return False
+
     def set_image_source(self, image: np.ndarray) -> None:
         validate_image(image)
         self._image_source = image.copy()
@@ -449,3 +464,71 @@ class PipelineWorker(_ThreadBase):
             executor.shutdown(wait=False, cancel_futures=True)
             capture.release()
             self.status_changed.emit("Đã dừng luồng phát.")
+
+
+def build_default_feedback_workflow(
+    base_config_path: Path = Path("configs/default.yaml"),
+    override_config_path: Path = Path("configs/kaggle.yaml"),
+) -> FeedbackRetrainWorkflow:
+    override_path = override_config_path if override_config_path.is_file() else None
+    merged = load_merged_config(
+        base_config_path=base_config_path,
+        override_config_path=override_path,
+    )
+    sync_config = KaggleSyncConfig.from_config_dict(merged)
+    return FeedbackRetrainWorkflow(config=sync_config)
+
+
+class FeedbackSyncWorker(_ThreadBase):
+    if pyqtSignal is not None:
+        status_changed = pyqtSignal(str)
+        save_completed = pyqtSignal(object)
+        weights_ready = pyqtSignal(object)
+        error_occurred = pyqtSignal(str)
+
+    def __init__(
+        self,
+        workflow: FeedbackRetrainWorkflow,
+        action: str,
+        result: PipelineResult | None = None,
+        detections_override: list[RecognizedText] | None = None,
+        poll_interval_seconds: float = 30.0,
+        timeout_seconds: float = 1800.0,
+        parent: Any | None = None,
+    ) -> None:
+        _require_pyqt6()
+        if action not in ("save", "wait_pull"):
+            raise ValueError(f"Unsupported feedback action: {action}")
+        super().__init__(parent)
+        self._workflow = workflow
+        self._action = action
+        self._result = result
+        self._detections_override = detections_override
+        self._poll_interval_seconds = poll_interval_seconds
+        self._timeout_seconds = timeout_seconds
+
+    def run(self) -> None:
+        try:
+            if self._action == "save":
+                if self._result is None:
+                    raise ValueError("result is required for save action")
+                self.status_changed.emit("Đang lưu mẫu học lại...")
+                workflow_result = self._workflow.save_and_process(
+                    result=self._result,
+                    detections_override=self._detections_override,
+                )
+                self.save_completed.emit(workflow_result)
+                return
+
+            self.status_changed.emit("Đang kiểm tra trạng thái train trên Kaggle...")
+            sync_result = self._workflow.wait_and_pull_weights(
+                poll_interval_seconds=self._poll_interval_seconds,
+                timeout_seconds=self._timeout_seconds,
+                on_status=self._emit_kernel_status,
+            )
+            self.weights_ready.emit(sync_result)
+        except Exception as exc:
+            self.error_occurred.emit(str(exc))
+
+    def _emit_kernel_status(self, status: KernelStatusResult) -> None:
+        self.status_changed.emit(status.message)

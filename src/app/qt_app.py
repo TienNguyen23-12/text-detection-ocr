@@ -7,13 +7,20 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from src.app.worker import (
+    FeedbackSyncWorker,
     PipelineFactory,
     PipelineWorker,
+    build_default_feedback_workflow,
     extract_display_artifacts,
     resolve_tesseract_cmd,
 )
 from src.core.image_utils import bgr_to_rgb, ensure_uint8, validate_image
-from src.core.models import PipelineResult, PipelineStageArtifact
+from src.core.models import PipelineResult, PipelineStageArtifact, RecognizedText
+from src.pipeline.feedback_sync import (
+    FeedbackRetrainWorkflow,
+    FeedbackWorkflowResult,
+    SyncActionResult,
+)
 
 try:
     from PyQt6.QtCore import Qt
@@ -109,21 +116,38 @@ def ndarray_to_qimage(image: np.ndarray) -> Any:
 
 
 class MainWindow(_WindowBase):
-    def __init__(self, factory: PipelineFactory | None = None) -> None:
+    def __init__(
+        self,
+        factory: PipelineFactory | None = None,
+        feedback_workflow: FeedbackRetrainWorkflow | None = None,
+    ) -> None:
         _require_pyqt6()
         super().__init__()
         self._factory = PipelineFactory() if factory is None else factory
+        self._feedback_workflow = (
+            feedback_workflow
+            if feedback_workflow is not None
+            else self._init_default_feedback_workflow()
+        )
         self._cnn_weights_path: Path | None = self._factory.find_default_cnn_weights()
         self._east_model_path: Path | None = self._factory.find_default_east_model()
         self._current_image: np.ndarray | None = None
         self._last_result: PipelineResult | None = None
         self._displayed_image: np.ndarray | None = None
         self._worker: PipelineWorker | None = None
+        self._feedback_worker: FeedbackSyncWorker | None = None
 
         self.setWindowTitle("HCM-UTE Xử Lý Ảnh Số — Nhận Dạng Chữ Trong Ảnh (OCR)")
         self.resize(1320, 840)
         self._build_ui()
+        self._refresh_feedback_status_label()
         self._apply_initial_pipeline()
+
+    def _init_default_feedback_workflow(self) -> FeedbackRetrainWorkflow | None:
+        try:
+            return build_default_feedback_workflow()
+        except Exception:
+            return None
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -233,6 +257,18 @@ class MainWindow(_WindowBase):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         right_layout.addWidget(self.results_table)
+
+        feedback_row = QHBoxLayout()
+        self.feedback_status_label = QLabel("Chờ đồng bộ: 0/10")
+        self.save_feedback_btn = QPushButton("Lưu Mẫu Học Lại")
+        self.save_feedback_btn.clicked.connect(self._save_feedback_sample)
+        self.pull_weights_btn = QPushButton("Tải & Nạp Trọng Số Mới")
+        self.pull_weights_btn.clicked.connect(self._pull_latest_weights)
+
+        feedback_row.addWidget(self.feedback_status_label, stretch=1)
+        feedback_row.addWidget(self.save_feedback_btn)
+        feedback_row.addWidget(self.pull_weights_btn)
+        right_layout.addLayout(feedback_row)
 
         splitter.addWidget(left_panel)
         splitter.addWidget(right_panel)
@@ -451,7 +487,10 @@ class MainWindow(_WindowBase):
                 f"({box.x_min}, {box.y_min}, {box.x_max}, {box.y_max})",
             )
             for col_idx, value in enumerate(values):
-                self.results_table.setItem(row_idx, col_idx, QTableWidgetItem(value))
+                cell = QTableWidgetItem(value)
+                if col_idx != 1:
+                    cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.results_table.setItem(row_idx, col_idx, cell)
 
     def _populate_intermediate_strip(
         self,
@@ -520,6 +559,125 @@ class MainWindow(_WindowBase):
             Image.fromarray(bgr_to_rgb(self._displayed_image)).save(selected)
             self.statusBar().showMessage(f"Đã lưu: {selected}")
 
+    def _refresh_feedback_status_label(self) -> None:
+        if self._feedback_workflow is None:
+            self.feedback_status_label.setText("Học lại: Chưa cấu hình")
+            return
+        state = self._feedback_workflow.store.get_sync_state()
+        pending = int(state.get("pending_samples", 0))
+        threshold = self._feedback_workflow.config.batch_sync_threshold
+        self.feedback_status_label.setText(f"Chờ đồng bộ: {pending}/{threshold}")
+
+    def _set_feedback_buttons_enabled(self, enabled: bool) -> None:
+        self.save_feedback_btn.setEnabled(enabled)
+        self.pull_weights_btn.setEnabled(enabled)
+
+    def _collect_verified_detections(self) -> list[RecognizedText]:
+        if self._last_result is None:
+            return []
+        verified: list[RecognizedText] = []
+        for row_idx, original in enumerate(self._last_result.detections):
+            cell = self.results_table.item(row_idx, 1)
+            edited_text = cell.text().strip() if cell is not None else original.text
+            confidence = (
+                1.0
+                if edited_text and edited_text != original.text
+                else original.confidence
+            )
+            verified.append(
+                RecognizedText(
+                    box=original.box,
+                    text=edited_text,
+                    confidence=confidence,
+                )
+            )
+        return verified
+
+    def _start_feedback_worker(self, worker: FeedbackSyncWorker) -> None:
+        self._feedback_worker = worker
+        self._set_feedback_buttons_enabled(False)
+        worker.status_changed.connect(self.statusBar().showMessage)
+        worker.save_completed.connect(self._on_feedback_saved)
+        worker.weights_ready.connect(self._on_weights_ready)
+        worker.error_occurred.connect(self._on_feedback_error)
+        worker.finished.connect(self._on_feedback_worker_finished)
+        worker.start()
+
+    def _save_feedback_sample(self) -> None:
+        if self._feedback_workflow is None:
+            self.statusBar().showMessage("Chưa cấu hình quy trình học lại dữ liệu.")
+            return
+        if self._last_result is None:
+            self.statusBar().showMessage("Chưa có kết quả OCR để lưu mẫu học lại.")
+            return
+        if self._feedback_worker is not None and self._feedback_worker.isRunning():
+            self.statusBar().showMessage("Đang có tác vụ đồng bộ Kaggle đang chạy.")
+            return
+        detections_override = self._collect_verified_detections()
+        worker = FeedbackSyncWorker(
+            workflow=self._feedback_workflow,
+            action="save",
+            result=self._last_result,
+            detections_override=detections_override,
+            parent=self,
+        )
+        self._start_feedback_worker(worker)
+
+    def _pull_latest_weights(self) -> None:
+        if self._feedback_workflow is None:
+            self.statusBar().showMessage("Chưa cấu hình quy trình đồng bộ Kaggle.")
+            return
+        if self._feedback_worker is not None and self._feedback_worker.isRunning():
+            self.statusBar().showMessage("Đang có tác vụ đồng bộ Kaggle đang chạy.")
+            return
+        worker = FeedbackSyncWorker(
+            workflow=self._feedback_workflow,
+            action="wait_pull",
+            parent=self,
+        )
+        self._start_feedback_worker(worker)
+
+    def _on_feedback_saved(self, result: FeedbackWorkflowResult) -> None:
+        self._refresh_feedback_status_label()
+        self.statusBar().showMessage(result.status_message)
+
+    def _on_weights_ready(self, result: SyncActionResult) -> None:
+        if not result.succeeded or result.artifact_path is None:
+            self.statusBar().showMessage(result.message)
+            return
+        self._cnn_weights_path = result.artifact_path
+        reloaded = (
+            self._worker.reload_detector_weights(result.artifact_path)
+            if self._worker is not None
+            else False
+        )
+        if reloaded:
+            self.statusBar().showMessage(
+                f"Đã nạp nóng trọng số CNN mới: {result.artifact_path.name}"
+            )
+            if (
+                self._current_image is not None
+                and self._worker is not None
+                and not self._worker.isRunning()
+            ):
+                self.run_on_image(self._current_image)
+        else:
+            self.statusBar().showMessage(
+                f"Đã tải trọng số mới ({result.artifact_path.name}). "
+                "Chọn cấu hình DIP + Deep CNN để sử dụng."
+            )
+
+    def _on_feedback_error(self, message: str) -> None:
+        self.statusBar().showMessage(f"Lỗi đồng bộ học lại: {message}")
+
+    def _on_feedback_worker_finished(self) -> None:
+        self._set_feedback_buttons_enabled(True)
+        self._refresh_feedback_status_label()
+
+    def _stop_feedback_worker(self) -> None:
+        if self._feedback_worker is not None and self._feedback_worker.isRunning():
+            self._feedback_worker.wait(3000)
+
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         if self._displayed_image is not None:
@@ -528,6 +686,12 @@ class MainWindow(_WindowBase):
 
     def closeEvent(self, event: Any) -> None:
         self._stop_worker()
+        self._stop_feedback_worker()
+        if self._feedback_workflow is not None:
+            try:
+                self._feedback_workflow.flush_pending_on_exit()
+            except Exception:
+                pass
         super().closeEvent(event)
 
 
