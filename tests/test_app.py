@@ -12,6 +12,7 @@ from PIL import Image
 
 from src.app.qt_app import MainWindow, load_image_bgr, ndarray_to_qimage
 from src.app.worker import (
+    FeedbackSyncWorker,
     PipelineFactory,
     PipelineWorker,
     SafeRecognizerWrapper,
@@ -338,6 +339,40 @@ class PyQt6AppTests(unittest.TestCase):
         self.assertEqual(detector.reloaded_paths, [weights_file])
         self.assertEqual(window._cnn_weights_path, weights_file)
         window.close()
+
+    def test_closing_window_cancels_running_wait_pull_worker(self) -> None:
+        class _RunningStatusRunner:
+            def run(self, command: list[str], cwd: Path | None = None) -> CommandResult:
+                return CommandResult(
+                    returncode=0,
+                    stdout='owner/kernel has status "KernelWorkerStatus.RUNNING"',
+                    stderr="",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = KaggleSyncConfig(
+                dataset_dir=root / "feedback",
+                kernel_slug="owner/kernel",
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(
+                    config=config, runner=_RunningStatusRunner()
+                ),
+            )
+            window = MainWindow(feedback_workflow=workflow)
+            worker = FeedbackSyncWorker(
+                workflow=workflow,
+                action="wait_pull",
+                poll_interval_seconds=30.0,
+                timeout_seconds=300.0,
+                parent=window,
+            )
+            window._start_feedback_worker(worker)
+            self._app.processEvents()
+            window.close()
+            self.assertFalse(worker.isRunning())
 
 
 if __name__ == "__main__":

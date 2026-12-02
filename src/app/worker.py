@@ -336,6 +336,7 @@ class PipelineWorker(_ThreadBase):
         super().__init__(parent)
         self._pipeline = pipeline
         self._lock = threading.Lock()
+        self._model_lock = threading.Lock()
         self._image_source: np.ndarray | None = None
         self._stream_source: str | int | None = None
         self._stop_requested = False
@@ -348,7 +349,7 @@ class PipelineWorker(_ThreadBase):
             self._pipeline = pipeline
 
     def reload_detector_weights(self, weights_path: Path) -> bool:
-        with self._lock:
+        with self._lock, self._model_lock:
             detector = self._pipeline._detector
             reload_fn = getattr(detector, "reload_weights", None)
             if callable(reload_fn):
@@ -389,12 +390,21 @@ class PipelineWorker(_ThreadBase):
         try:
             self.status_changed.emit("Đang xử lý ảnh...")
             pipeline = self._get_pipeline()
-            result = pipeline.run(image)
+            with self._model_lock:
+                result = pipeline.run(image)
             fps = 1000.0 / max(1.0, result.elapsed_ms)
             self.result_ready.emit(result, fps)
             self.status_changed.emit("Đã xử lý xong ảnh.")
         except Exception as exc:
             self.error_occurred.emit(str(exc))
+
+    def _run_stream_inference(
+        self,
+        stream_pipeline: TextDetectionOCRPipeline,
+        frame: np.ndarray,
+    ) -> PipelineResult:
+        with self._model_lock:
+            return stream_pipeline.run(frame)
 
     def _build_stream_pipeline(
         self,
@@ -453,7 +463,11 @@ class PipelineWorker(_ThreadBase):
                     and (now - last_ocr_submit) >= self._ocr_interval_s
                 ):
                     stream_pipeline = self._build_stream_pipeline(self._get_pipeline())
-                    pending_future = executor.submit(stream_pipeline.run, frame.copy())
+                    pending_future = executor.submit(
+                        self._run_stream_inference,
+                        stream_pipeline,
+                        frame.copy(),
+                    )
                     last_ocr_submit = now
 
                 rendered = draw_ocr_overlay(frame, latest_detections)
@@ -506,6 +520,11 @@ class FeedbackSyncWorker(_ThreadBase):
         self._detections_override = detections_override
         self._poll_interval_seconds = poll_interval_seconds
         self._timeout_seconds = timeout_seconds
+        self._stop_event = threading.Event()
+
+    def stop_sync(self) -> None:
+        self._stop_event.set()
+        self.requestInterruption()
 
     def run(self) -> None:
         try:
@@ -525,6 +544,7 @@ class FeedbackSyncWorker(_ThreadBase):
                 poll_interval_seconds=self._poll_interval_seconds,
                 timeout_seconds=self._timeout_seconds,
                 on_status=self._emit_kernel_status,
+                should_stop=self._stop_event.is_set,
             )
             self.weights_ready.emit(sync_result)
         except Exception as exc:

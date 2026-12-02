@@ -676,6 +676,7 @@ class MainWindow(_WindowBase):
 
     def _stop_feedback_worker(self) -> None:
         if self._feedback_worker is not None and self._feedback_worker.isRunning():
+            self._feedback_worker.stop_sync()
             self._feedback_worker.wait(3000)
 
     def resizeEvent(self, event: Any) -> None:
