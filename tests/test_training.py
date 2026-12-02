@@ -1,7 +1,9 @@
 import csv
 import importlib.util
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -94,7 +96,8 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(training_cfg.batch_size, 128)
         self.assertEqual(training_cfg.hard_negatives_per_image, 2)
         self.assertEqual(training_cfg.max_patches_per_source, 150000)
-        self.assertEqual(training_cfg.num_workers, 2)
+        self.assertEqual(training_cfg.num_workers, 0)
+        self.assertEqual(training_cfg.io_workers, 8)
         self.assertEqual(training_cfg.patch_size, (32, 64))
         self.assertEqual(training_cfg.seed, 42)
 
@@ -186,23 +189,61 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
                 BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60),
             )
             builder = TextPatchDatasetBuilder()
-            images_u8, labels = builder.extract_uint8_patches(
-                samples=[sample_a, sample_b],
-                patch_size=(32, 64),
-                roi_padding_px=2,
-                negatives_per_image=2,
-                hard_negatives_per_image=2,
-                max_negative_iou=0.1,
-                max_patches_per_source=4,
-                seed=42,
-                augment_positives=False,
-            )
+            captured = io.StringIO()
+            with redirect_stdout(captured):
+                images_u8, labels = builder.extract_uint8_patches(
+                    samples=[sample_a, sample_b],
+                    patch_size=(32, 64),
+                    roi_padding_px=2,
+                    negatives_per_image=2,
+                    hard_negatives_per_image=2,
+                    max_negative_iou=0.1,
+                    max_patches_per_source=4,
+                    seed=42,
+                    augment_positives=False,
+                    progress_interval=1,
+                    progress_label="train",
+                )
 
+        output = captured.getvalue()
+        self.assertIn("[train] Processed 1/2 images", output)
+        self.assertIn("[train] Ready: 4 patches", output)
         self.assertEqual(images_u8.dtype, np.uint8)
         self.assertEqual(images_u8.shape, (4, 1, 32, 64))
         self.assertEqual(labels.shape, (4,))
         self.assertGreaterEqual(int((labels == 1).sum()), 1)
         self.assertGreaterEqual(int((labels == 0).sum()), 1)
+
+    def test_extract_uint8_patches_parallel_io_matches_single_thread(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            samples = [
+                _write_synthetic_sample(
+                    tmp_root,
+                    f"doc_{idx}",
+                    "TEXT",
+                    BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60),
+                )
+                for idx in range(20)
+            ]
+            builder = TextPatchDatasetBuilder()
+            seq_x, seq_y = builder.extract_uint8_patches(
+                samples=samples,
+                patch_size=(32, 64),
+                negatives_per_image=1,
+                seed=11,
+                io_workers=1,
+            )
+            par_x, par_y = builder.extract_uint8_patches(
+                samples=samples,
+                patch_size=(32, 64),
+                negatives_per_image=1,
+                seed=11,
+                io_workers=4,
+            )
+
+        self.assertTrue(np.array_equal(seq_x, par_x))
+        self.assertTrue(np.array_equal(seq_y, par_y))
 
     def test_save_history_csv_writes_expected_columns_and_rows(self) -> None:
         history = [

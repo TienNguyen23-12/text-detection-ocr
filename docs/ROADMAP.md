@@ -5,12 +5,18 @@
   - **Nguyễn Thành Tiến** (`24110352`) — `165đ` thô (`1.1, 1.3, 2.2, 2.3, 2.4, 3.1, 3.3`) → đạt trần `40/40/40`, tổng `100đ`
   - **Nguyễn Đặng Cao Tường** (`24110375`) — `165đ` thô (`1.2, 1.4, 1.5, 2.1, 2.5, 3.2, 3.4, 3.5`) → đạt trần `40/40/40`, tổng `100đ`
 - **Giáo trình bám sát**: `../digital-image-processing-agent-handbook.md` (14 mục chuẩn Gonzalez & Woods, phù hợp SV năm 3 mới học Xử lý ảnh số)
-- **Dataset (3 bộ dữ liệu chính + ảnh tự chụp)**:
-  1. **ICDAR 2015** — chữ trong cảnh tự nhiên / biển hiệu ngoài trời
-  2. **SROIE 2019** — ảnh hóa đơn scan thực tế
-  3. **FUNSD** — ảnh biểu mẫu / tài liệu scan nhiều trường văn bản
-  4. Ảnh tài liệu / hóa đơn / biển hiệu tự chụp bổ sung (`data/samples/`)
-- **Huấn luyện**: Kaggle GPU (`configs/kaggle.yaml`) cho mạng **Deep CNN cơ bản (Mục 12.2)** → tải weights `.pth` & biểu đồ `loss/accuracy` về máy
+- **Dataset (Mở rộng quy mô 100k+ ảnh từ 10 nguồn thực tế + ảnh tự chụp)**:
+  1. **ICDAR 2015** (`icdar`) — chữ trong cảnh tự nhiên / biển hiệu ngoài trời
+  2. **SROIE 2019** (`sroie`) — ảnh hóa đơn scan thực tế
+  3. **FUNSD** (`funsd`) — ảnh biểu mẫu / tài liệu scan nhiều trường văn bản
+  4. **TextOCR** (`textocr`, `max_samples=28000`) — tập chữ cảnh tự nhiên quy mô lớn nhiều mật độ/kích thước
+  5. **COCO-Text v2.0** (`cocotext`, `max_samples=20000`) — chữ ngoài trời trên nền phức tạp, chữ nhỏ/xa
+  6. **SCUT-CTW1500** (`ctw1500`) — chữ uốn cong, nhãn đa giác nhiều đỉnh
+  7. **Total-Text** (`totaltext`) — chữ nghiêng / uốn cong trong cảnh tự nhiên
+  8. **IIIT5K-Words** (`word_crop`) — từ cắt sẵn đa kiểu chữ / phông nền
+  9. **SynthText Cropped** (`word_crop`, `max_samples=50000`) — dữ liệu chữ tổng hợp tăng cường đa ánh sáng/góc nhìn
+  10. **Feedback Dataset** (`icdar`, `train_only: true`) — mẫu phản hồi người dùng lưu từ app `PyQt6`, cùng ảnh tài liệu / hóa đơn / chứng chỉ tự chụp (`data/samples/`)
+- **Huấn luyện**: Kaggle GPU `T4 x2` (`configs/kaggle.yaml`) cho mạng **Deep CNN cơ bản (Mục 12.2)** dùng bộ đệm `uint8` RAM-pool + **Sobel Hard-Negative Mining (Mục 3.4)** + cân bằng tối đa `150,000` patch/nguồn → tải weights `.pth` & biểu đồ `loss/accuracy` về máy
 - **Đối chiếu nâng cao**: Bổ sung **OpenCV Pretrained EAST (`.pb`)** qua `cv2.dnn` chỉ để chạy so sánh benchmark & hỗ trợ Demo trên ảnh cảnh ngoài trời nền rối (không tự code/train EAST hay CRNN/CRAFT)
 - **Demo**: `PyQt6` Desktop (Ảnh / Video / Camera + dải ảnh trung gian từng bước DIP)
 
@@ -25,7 +31,7 @@
 | **1.3** | Mô hình Detection & OCR (Classical Morphology + Deep CNN Mục 12.2 + Tesseract + OpenCV EAST `.pb` đối chiếu) | **Tiến** (`24110352`) | Phase 4A, Phase 4B |
 | **1.4** | Cải tiến lai DIP kết hợp mô hình (tối ưu tiền xử lý ảnh & ROI trước OCR, ablation từng bước DIP) | **Tường** (`24110375`) | Phase 3A, Phase 5A |
 | **1.5** | Ứng dụng Demo Desktop `PyQt6` (Ảnh / Video / Camera + ảnh trung gian + kết quả OCR) | **Tường** (`24110375`) | Phase 5B |
-| **2.1** | 3 tập dữ liệu thực tế (**ICDAR 2015 + SROIE 2019 + FUNSD**) + ảnh tự chụp, thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tường** (`24110375`) | Phase 3B, Phase 4B |
+| **2.1** | Hệ thống đa tập dữ liệu quy mô **100k+ ảnh** (**ICDAR 2015, SROIE 2019, FUNSD, TextOCR, COCO-Text v2, CTW1500, Total-Text, IIIT5K, SynthText Cropped, Feedback** + ảnh tự chụp), thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tường** (`24110375`) | Phase 3B, Phase 4B |
 | **2.2** | Bộ chỉ số đánh giá định lượng (`IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`) | **Tiến** (`24110352`) | Phase 5A |
 | **2.3** | Phân tích trực quan ca đúng / ca sai & hạn chế của dữ liệu / thuật toán | **Tiến** (`24110352`) | Phase 5A |
 | **2.4** | So sánh định lượng các cấu hình (Baseline cổ điển vs DIP cổ điển vs DIP + Deep CNN vs OpenCV EAST `.pb`) | **Tiến** (`24110352`) | Phase 4A, Phase 5A |
@@ -114,10 +120,10 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 
 ---
 
-### Phase 3B — Đa Dataset (ICDAR 2015 + SROIE 2019 + FUNSD), Augmentation & Kaggle Config `[ĐÃ XONG]`
+### Phase 3B — Đa Dataset Quy Mô 100k+ Ảnh, Augmentation & Kaggle Config `[ĐÃ XONG]`
 - **Phụ trách chính**: **Tường** (`2.1`, chuẩn bị `2.5`)
 - **Files do Tường phụ trách**:
-  - `src/evaluation/dataset.py` (`ICDAR2015DatasetLoader`: hỗ trợ cả 3 bộ **ICDAR 2015**, **SROIE 2019**, **FUNSD JSON** qua `load_from_root` & `load_multiple`, tự nhận cấu trúc Kaggle & local, split `train/val/test`, xuất `dataset_summary.json` theo từng nguồn & `dataset_splits.csv`)
+  - `src/evaluation/dataset.py` (`ICDAR2015DatasetLoader`: hỗ trợ tự động **ICDAR 2015**, **SROIE 2019**, **FUNSD JSON**, **TextOCR JSON**, **COCO-Text v2**, **CTW1500**, **Total-Text YOLO**, **CORD JSON**, **IIIT5K / SynthText word-crop** qua `load_from_root` & `load_multiple`, duyệt thư mục `os.scandir` dừng sớm, giới hạn `max_samples`, split `train/val/test`, xuất `dataset_summary.json` theo từng nguồn & `dataset_splits.csv`)
   - `src/preprocessing/augmentation.py` (`DocumentAugmentor`: `resize_with_pad`, `normalize_zero_one`, `adjust_brightness_contrast`, `rotate`, `add_salt_pepper_noise`, `add_gaussian_noise`, `add_motion_blur` — đúng Mục 5.2 & 5.4)
   - `configs/kaggle.yaml`
   - `tests/test_dataset.py`
@@ -142,7 +148,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 - **Phụ trách song song theo file**:
   - **Tiến** (`1.3`, yêu cầu biểu đồ train của PDF mục 2):
     - `src/pipeline/config_loader.py`: Load và merge `configs/default.yaml` + `configs/kaggle.yaml`
-    - `src/pipeline/train_text_cnn.py`: Trích patch `Text` / `Non-Text` từ 3 bộ **ICDAR 2015 + SROIE 2019 + FUNSD**, train `TextRegionCNN` (Mục 12.2) trên Kaggle GPU bằng `CrossEntropyLoss` + `Adam`, lưu `best_text_cnn.pth`, `history.csv`, vẽ biểu đồ `Train/Val Loss` & `Accuracy`
+    - `src/pipeline/train_text_cnn.py`: Trích patch `Text` / `Non-Text` dạng `uint8` RAM-pool + **Sobel Hard-Negative Mining (Mục 3.4)** + giới hạn `max_patches_per_source` từ 10 nguồn dữ liệu 100k+ ảnh (**ICDAR 2015, SROIE 2019, FUNSD, TextOCR, COCO-Text v2, CTW1500, Total-Text, IIIT5K, SynthText Cropped, Feedback `train_only`**), train `TextRegionCNN` (Mục 12.2) trên Kaggle GPU `T4 x2` (`nn.DataParallel`, `batch_size=128`) bằng `CrossEntropyLoss` + `Adam`, lưu `best_text_cnn.pth`, `history.csv`, vẽ biểu đồ `Train/Val Loss` & `Accuracy`
   - **Tường** (`1.2`, `2.1`, chuẩn bị hình cho `3.3`):
     - `src/evaluation/visualize_steps.py`: Xuất lưới ảnh trước/sau từng bước tiền xử lý DIP (HSI-I, Median/Gaussian, HE vs CLAHE, Homomorphic, Unsharp, Otsu, Morphology, Deskew) và biểu đồ thống kê phân bố dataset vào `outputs/`
     - Thu thập & chuẩn hóa ~20–30 ảnh tài liệu / hóa đơn / biển hiệu tự chụp để kiểm thử thực tế

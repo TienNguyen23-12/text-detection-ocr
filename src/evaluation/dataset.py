@@ -1,7 +1,9 @@
 import csv
 import json
+import os
 import random
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
@@ -223,20 +225,24 @@ class ICDAR2015DatasetLoader:
             raise FileNotFoundError(f"Images directory not found: {images_path}")
 
         gt_root = Path(gt_dir) if gt_dir is not None else None
-        image_files = sorted(
-            path
-            for path in images_path.iterdir()
-            if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS
-        )
+        image_files: list[Path] = []
+        with os.scandir(images_path) as entries:
+            for entry in entries:
+                if (
+                    entry.is_file(follow_symlinks=False)
+                    and Path(entry.name).suffix.lower() in self._IMAGE_EXTENSIONS
+                ):
+                    image_files.append(Path(entry.path))
+        image_files.sort(key=lambda item: item.name)
         image_files = self._subsample_items(image_files, max_samples, seed)
+        sizes_by_path = self._read_image_sizes(image_files)
 
         samples: list[DatasetSample] = []
         for image_path in image_files:
-            try:
-                with Image.open(image_path) as handle:
-                    width, height = handle.size
-            except (OSError, ValueError):
+            dimensions = sizes_by_path.get(image_path)
+            if dimensions is None:
                 continue
+            width, height = dimensions
             gt_path = self._resolve_gt_path(image_path, gt_root)
             annotations = (
                 self.parse_ground_truth(gt_path, image_size=(width, height))
@@ -445,41 +451,61 @@ class ICDAR2015DatasetLoader:
         if not isinstance(imgs_map, dict) or not isinstance(anns_map, dict):
             raise ValueError(f"Unsupported JSON manifest schema: {manifest_path}")
 
+        image_index: dict[str, Path] | None = None
+        candidates: list[tuple[str, dict[str, object], Path]] = []
+        early_stop_single = max_samples is not None and max_samples <= 1
+        for image_id in sorted(imgs_map.keys(), key=str):
+            img_meta = imgs_map[image_id]
+            if not isinstance(img_meta, dict):
+                continue
+            file_name = str(img_meta.get("file_name", ""))
+            resolved_path: Path | None = None
+            if file_name:
+                direct = root / file_name
+                if direct.is_file():
+                    resolved_path = direct
+                else:
+                    if image_index is None:
+                        image_index = self._build_image_index(root)
+                    resolved_path = image_index.get(Path(file_name).name)
+            if resolved_path is None:
+                continue
+            candidates.append((str(image_id), img_meta, resolved_path))
+            if early_stop_single and len(candidates) >= 1:
+                break
+
+        selected = self._subsample_items(candidates, max_samples, seed)
+        selected_ids = {image_id for image_id, _, _ in selected}
         anns_by_image: dict[str, list[TextAnnotation]] = {}
         for raw_ann in anns_map.values():
             if not isinstance(raw_ann, dict):
                 continue
             image_id = str(raw_ann.get("image_id", ""))
+            if image_id not in selected_ids:
+                continue
             annotation = self._parse_xywh_manifest_entry(raw_ann)
-            if image_id and annotation is not None:
+            if annotation is not None:
                 anns_by_image.setdefault(image_id, []).append(annotation)
 
-        image_index = self._build_image_index(root)
-        candidates: list[tuple[str, dict[str, object], Path]] = []
-        for image_id in sorted(imgs_map.keys(), key=str):
-            img_meta = imgs_map[image_id]
-            if not isinstance(img_meta, dict):
-                continue
-            resolved_path = self._resolve_manifest_image_path(
-                root=root,
-                file_name=str(img_meta.get("file_name", "")),
-                image_index=image_index,
-            )
-            if resolved_path is None:
-                continue
-            candidates.append((str(image_id), img_meta, resolved_path))
+        missing_size_paths = [
+            image_path
+            for _, img_meta, image_path in selected
+            if int(img_meta.get("width", 0) or 0) <= 0
+            or int(img_meta.get("height", 0) or 0) <= 0
+        ]
+        fallback_sizes = (
+            self._read_image_sizes(missing_size_paths) if missing_size_paths else {}
+        )
 
-        selected = self._subsample_items(candidates, max_samples, seed)
         samples: list[DatasetSample] = []
         for image_id, img_meta, image_path in selected:
             width = int(img_meta.get("width", 0) or 0)
             height = int(img_meta.get("height", 0) or 0)
             if width <= 0 or height <= 0:
-                try:
-                    with Image.open(image_path) as handle:
-                        width, height = handle.size
-                except (OSError, ValueError):
+                dimensions = fallback_sizes.get(image_path)
+                if dimensions is None:
                     continue
+                width, height = dimensions
             samples.append(
                 DatasetSample(
                     image_path=image_path,
@@ -540,22 +566,23 @@ class ICDAR2015DatasetLoader:
         max_samples: int | None,
         seed: int,
     ) -> list[DatasetSample]:
-        image_files = sorted(
-            path
-            for path in root.rglob("*")
-            if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS
+        collect_limit = (
+            max_samples
+            if max_samples is None or max_samples <= 1
+            else min(max_samples * 2, max_samples + 10000)
         )
+        image_files = self._collect_image_files_fast(root, limit=collect_limit)
         if not image_files:
             raise FileNotFoundError(f"No word-crop images found under: {root}")
         selected = self._subsample_items(image_files, max_samples, seed)
+        sizes_by_path = self._read_image_sizes(selected)
 
         samples: list[DatasetSample] = []
         for image_path in selected:
-            try:
-                with Image.open(image_path) as handle:
-                    width, height = handle.size
-            except (OSError, ValueError):
+            dimensions = sizes_by_path.get(image_path)
+            if dimensions is None:
                 continue
+            width, height = dimensions
             if width <= 0 or height <= 0:
                 continue
             polygon = ((0, 0), (width, 0), (width, height), (0, height))
@@ -587,26 +614,71 @@ class ICDAR2015DatasetLoader:
             )
         return samples
 
-    def _build_image_index(self, root: Path) -> dict[str, Path]:
-        index: dict[str, Path] = {}
-        for path in root.rglob("*"):
-            if path.is_file() and path.suffix.lower() in self._IMAGE_EXTENSIONS:
-                index.setdefault(path.name, path)
-        return index
-
-    def _resolve_manifest_image_path(
+    def _collect_image_files_fast(
         self,
         root: Path,
-        file_name: str,
-        image_index: dict[str, Path],
-    ) -> Path | None:
-        if not file_name:
+        limit: int | None = None,
+    ) -> list[Path]:
+        collected: list[Path] = []
+        pending_dirs: deque[Path] = deque([root])
+        while pending_dirs:
+            current = pending_dirs.popleft()
+            try:
+                with os.scandir(current) as entries:
+                    child_dirs: list[Path] = []
+                    child_files: list[Path] = []
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            child_dirs.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            if (
+                                Path(entry.name).suffix.lower()
+                                in self._IMAGE_EXTENSIONS
+                            ):
+                                child_files.append(Path(entry.path))
+                    child_dirs.sort(key=lambda item: item.name)
+                    child_files.sort(key=lambda item: item.name)
+                    for file_path in child_files:
+                        collected.append(file_path)
+                        if limit is not None and len(collected) >= limit:
+                            return collected
+                    pending_dirs.extend(child_dirs)
+            except OSError:
+                continue
+        return collected
+
+    def _read_single_image_size(self, image_path: Path) -> tuple[int, int] | None:
+        try:
+            with Image.open(image_path) as handle:
+                return int(handle.size[0]), int(handle.size[1])
+        except (OSError, ValueError):
             return None
-        direct = root / file_name
-        if direct.is_file():
-            return direct
-        basename = Path(file_name).name
-        return image_index.get(basename)
+
+    def _read_image_sizes(
+        self,
+        image_paths: list[Path],
+        io_workers: int = 8,
+    ) -> dict[Path, tuple[int, int]]:
+        if not image_paths:
+            return {}
+        if io_workers <= 1 or len(image_paths) <= 32:
+            raw_sizes = [self._read_single_image_size(path) for path in image_paths]
+        else:
+            with ThreadPoolExecutor(max_workers=io_workers) as executor:
+                raw_sizes = list(
+                    executor.map(self._read_single_image_size, image_paths)
+                )
+        return {
+            path: dims
+            for path, dims in zip(image_paths, raw_sizes, strict=True)
+            if dims is not None
+        }
+
+    def _build_image_index(self, root: Path) -> dict[str, Path]:
+        index: dict[str, Path] = {}
+        for path in self._collect_image_files_fast(root):
+            index.setdefault(path.name, path)
+        return index
 
     def _has_paired_text_annotations(self, directory: Path) -> bool:
         has_image = False

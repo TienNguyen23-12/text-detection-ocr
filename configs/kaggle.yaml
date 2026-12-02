@@ -70,4 +70,5 @@ training:
   negatives_per_image: 4
   hard_negatives_per_image: 2
   max_patches_per_source: 150000
-  num_workers: 2
+  num_workers: 0
+  io_workers: 8
