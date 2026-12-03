@@ -417,7 +417,8 @@ def main(argv: list[str] | None = None) -> int:
         loader = ICDAR2015DatasetLoader()
         sources = _parse_dataset_roots(args.dataset_root)
         samples = loader.load_multiple(sources)
-        split_samples = loader.split_samples(samples)
+        cleaned_samples = loader.clean_samples(samples)
+        split_samples = loader.split_two_stage(cleaned_samples)
         loader.export_summary(split_samples, args.output_dir)
         visualizer.save_dataset_distribution(split_samples, args.output_dir)
 

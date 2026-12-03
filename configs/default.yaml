@@ -32,3 +32,16 @@ recognition:
 
 evaluation:
   iou_threshold: 0.5
+
+dataset:
+  split_mode: two_stage
+  train_pool_ratio: 0.8
+  train_from_pool_ratio: 0.9
+  test_ratio: 0.2
+  stratify_by_source: true
+  clean_enabled: true
+  clean_shard_size: 2000
+  min_box_size: 2
+  drop_empty_annotations: true
+  deduplicate: true
+  seed: 42

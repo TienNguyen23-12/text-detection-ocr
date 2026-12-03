@@ -2,7 +2,7 @@ import argparse
 import csv
 import random
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +100,7 @@ class TrainingConfig:
     hard_negatives_per_image: int = 0
     max_negative_iou: float = 0.1
     max_patches_per_source: int | None = None
+    patch_shard_size: int = 2000
     num_workers: int = 0
     io_workers: int = 8
     seed: int = 42
@@ -121,6 +122,8 @@ class TrainingConfig:
             raise ValueError("max_negative_iou must be in [0.0, 1.0]")
         if self.max_patches_per_source is not None and self.max_patches_per_source <= 0:
             raise ValueError("max_patches_per_source must be > 0")
+        if self.patch_shard_size <= 0:
+            raise ValueError("patch_shard_size must be > 0")
         if self.num_workers < 0:
             raise ValueError("num_workers must be >= 0")
         if self.io_workers <= 0:
@@ -146,6 +149,7 @@ class TrainingConfig:
             ),
             max_negative_iou=float(training_cfg.get("max_negative_iou", 0.1)),
             max_patches_per_source=max_patches,
+            patch_shard_size=int(training_cfg.get("patch_shard_size", 2000)),
             num_workers=int(training_cfg.get("num_workers", 0)),
             io_workers=int(training_cfg.get("io_workers", 8)),
             seed=int(dataset_cfg.get("seed", 42)),
@@ -217,6 +221,173 @@ class TextPatchDatasetBuilder:
             for idx in range(len(labels))
         ]
 
+    def extract_uint8_patches_divide_and_conquer(
+        self,
+        samples: list[DatasetSample],
+        patch_size: tuple[int, int] = (32, 64),
+        roi_padding_px: int = 2,
+        negatives_per_image: int = 5,
+        max_negative_iou: float = 0.1,
+        seed: int = 42,
+        augment_positives: bool = False,
+        hard_negatives_per_image: int = 0,
+        max_patches_per_source: int | None = None,
+        shard_size: int = 2000,
+        skip_unreadable: bool = True,
+        io_workers: int = 8,
+        progress_interval: int = 5000,
+        progress_label: str | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if shard_size <= 0:
+            raise ValueError("shard_size must be > 0")
+        if not samples:
+            empty_shape = (0, 1, patch_size[0], patch_size[1])
+            return np.empty(empty_shape, dtype=np.uint8), np.empty((0,), dtype=np.int64)
+
+        shards = self._divide_sample_shards(samples, shard_size=shard_size)
+        if len(shards) == 1:
+            return self.extract_uint8_patches(
+                samples=shards[0],
+                patch_size=patch_size,
+                roi_padding_px=roi_padding_px,
+                negatives_per_image=negatives_per_image,
+                max_negative_iou=max_negative_iou,
+                seed=seed,
+                augment_positives=augment_positives,
+                hard_negatives_per_image=hard_negatives_per_image,
+                max_patches_per_source=max_patches_per_source,
+                skip_unreadable=skip_unreadable,
+                io_workers=io_workers,
+                progress_interval=progress_interval,
+                progress_label=progress_label,
+            )
+
+        shard_caps_list = self._allocate_shard_source_caps(
+            shards, max_patches_per_source=max_patches_per_source
+        )
+        shard_outputs: list[tuple[np.ndarray, np.ndarray]] = []
+        total_shards = len(shards)
+        for idx, (shard_samples, shard_caps) in enumerate(
+            zip(shards, shard_caps_list, strict=True)
+        ):
+            shard_label = (
+                f"{progress_label}-s{idx + 1}/{total_shards}"
+                if progress_label is not None
+                else None
+            )
+            shard_images, shard_labels = self.extract_uint8_patches(
+                samples=shard_samples,
+                patch_size=patch_size,
+                roi_padding_px=roi_padding_px,
+                negatives_per_image=negatives_per_image,
+                max_negative_iou=max_negative_iou,
+                seed=seed + idx,
+                augment_positives=augment_positives,
+                hard_negatives_per_image=hard_negatives_per_image,
+                max_patches_per_source=max_patches_per_source,
+                source_patch_caps=shard_caps,
+                skip_unreadable=skip_unreadable,
+                io_workers=io_workers,
+                progress_interval=progress_interval,
+                progress_label=shard_label,
+            )
+            if len(shard_labels) > 0:
+                shard_outputs.append((shard_images, shard_labels))
+
+        merged_images, merged_labels = self._merge_patch_tree(
+            shard_outputs, patch_size=patch_size
+        )
+        if progress_label is not None:
+            pos_count = int((merged_labels == 1).sum())
+            neg_count = int((merged_labels == 0).sum())
+            print(
+                f"[{progress_label}] Merged {total_shards} shards -> "
+                f"{len(merged_labels)} patches (pos={pos_count}, neg={neg_count})",
+                flush=True,
+            )
+        return merged_images, merged_labels
+
+    def _divide_sample_shards(
+        self,
+        samples: list[DatasetSample],
+        shard_size: int,
+    ) -> list[list[DatasetSample]]:
+        if not samples:
+            return []
+        if len(samples) <= shard_size:
+            return [samples]
+        mid = len(samples) // 2
+        return self._divide_sample_shards(
+            samples[:mid], shard_size=shard_size
+        ) + self._divide_sample_shards(samples[mid:], shard_size=shard_size)
+
+    def _allocate_shard_source_caps(
+        self,
+        shards: list[list[DatasetSample]],
+        max_patches_per_source: int | None,
+    ) -> list[dict[str, int] | None]:
+        if max_patches_per_source is None:
+            return [None for _ in shards]
+
+        total_by_source: dict[str, int] = {}
+        shard_source_counts: list[dict[str, int]] = []
+        for shard in shards:
+            counts: dict[str, int] = {}
+            for sample in shard:
+                counts[sample.source] = counts.get(sample.source, 0) + 1
+                total_by_source[sample.source] = (
+                    total_by_source.get(sample.source, 0) + 1
+                )
+            shard_source_counts.append(counts)
+
+        caps_by_shard: list[dict[str, int]] = [{} for _ in shards]
+        for source_name, total_count in total_by_source.items():
+            shard_indices = [
+                idx
+                for idx, counts in enumerate(shard_source_counts)
+                if counts.get(source_name, 0) > 0
+            ]
+            allocated = 0
+            remainders: list[tuple[float, int]] = []
+            for idx in shard_indices:
+                exact_share = (
+                    max_patches_per_source
+                    * shard_source_counts[idx][source_name]
+                    / total_count
+                )
+                base_share = int(exact_share)
+                caps_by_shard[idx][source_name] = base_share
+                allocated += base_share
+                remainders.append((exact_share - base_share, idx))
+            leftover = max_patches_per_source - allocated
+            remainders.sort(key=lambda item: (-item[0], item[1]))
+            for _, idx in remainders[:leftover]:
+                caps_by_shard[idx][source_name] += 1
+
+        return caps_by_shard
+
+    def _merge_patch_tree(
+        self,
+        shard_outputs: list[tuple[np.ndarray, np.ndarray]],
+        patch_size: tuple[int, int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not shard_outputs:
+            empty_shape = (0, 1, patch_size[0], patch_size[1])
+            return np.empty(empty_shape, dtype=np.uint8), np.empty((0,), dtype=np.int64)
+        if len(shard_outputs) == 1:
+            return shard_outputs[0]
+        mid = len(shard_outputs) // 2
+        left_images, left_labels = self._merge_patch_tree(
+            shard_outputs[:mid], patch_size=patch_size
+        )
+        right_images, right_labels = self._merge_patch_tree(
+            shard_outputs[mid:], patch_size=patch_size
+        )
+        return (
+            np.concatenate((left_images, right_images), axis=0),
+            np.concatenate((left_labels, right_labels), axis=0),
+        )
+
     def extract_uint8_patches(
         self,
         samples: list[DatasetSample],
@@ -232,6 +403,7 @@ class TextPatchDatasetBuilder:
         io_workers: int = 8,
         progress_interval: int = 5000,
         progress_label: str | None = None,
+        source_patch_caps: dict[str, int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         rng = random.Random(seed)
         patch_images: list[np.ndarray] = []
@@ -251,10 +423,12 @@ class TextPatchDatasetBuilder:
                     candidate = samples[cursor]
                     cursor += 1
                     source_used = source_counts.get(candidate.source, 0)
-                    if (
-                        max_patches_per_source is not None
-                        and source_used >= max_patches_per_source
-                    ):
+                    source_cap = (
+                        source_patch_caps.get(candidate.source)
+                        if source_patch_caps is not None
+                        else max_patches_per_source
+                    )
+                    if source_cap is not None and source_used >= source_cap:
                         continue
                     chunk_samples.append(candidate)
 
@@ -264,10 +438,12 @@ class TextPatchDatasetBuilder:
                 decoded_images = self._decode_image_chunk(chunk_samples, executor)
                 for sample, image in zip(chunk_samples, decoded_images, strict=True):
                     source_used = source_counts.get(sample.source, 0)
-                    if (
-                        max_patches_per_source is not None
-                        and source_used >= max_patches_per_source
-                    ):
+                    source_cap = (
+                        source_patch_caps.get(sample.source)
+                        if source_patch_caps is not None
+                        else max_patches_per_source
+                    )
+                    if source_cap is not None and source_used >= source_cap:
                         continue
                     if image is None:
                         if skip_unreadable:
@@ -277,9 +453,7 @@ class TextPatchDatasetBuilder:
                         )
 
                     remaining_for_source = (
-                        max_patches_per_source - source_used
-                        if max_patches_per_source is not None
-                        else None
+                        source_cap - source_used if source_cap is not None else None
                     )
                     added_from_sample = self._extract_sample_patches(
                         image=image,
@@ -592,20 +766,23 @@ class TextRegionCNNTrainer:
         )
         device = torch.device(device_name)
 
-        train_images, train_labels = self._patch_builder.extract_uint8_patches(
-            samples=train_samples,
-            patch_size=self._config.patch_size,
-            roi_padding_px=self._config.roi_padding_px,
-            negatives_per_image=self._config.negatives_per_image,
-            hard_negatives_per_image=self._config.hard_negatives_per_image,
-            max_negative_iou=self._config.max_negative_iou,
-            max_patches_per_source=self._config.max_patches_per_source,
-            seed=self._config.seed,
-            augment_positives=self._config.augment_train,
-            skip_unreadable=True,
-            io_workers=self._config.io_workers,
-            progress_interval=5000,
-            progress_label="train",
+        train_images, train_labels = (
+            self._patch_builder.extract_uint8_patches_divide_and_conquer(
+                samples=train_samples,
+                patch_size=self._config.patch_size,
+                roi_padding_px=self._config.roi_padding_px,
+                negatives_per_image=self._config.negatives_per_image,
+                hard_negatives_per_image=self._config.hard_negatives_per_image,
+                max_negative_iou=self._config.max_negative_iou,
+                max_patches_per_source=self._config.max_patches_per_source,
+                shard_size=self._config.patch_shard_size,
+                seed=self._config.seed,
+                augment_positives=self._config.augment_train,
+                skip_unreadable=True,
+                io_workers=self._config.io_workers,
+                progress_interval=5000,
+                progress_label="train",
+            )
         )
         if len(train_labels) == 0:
             raise ValueError("No training patches extracted from train_samples")
@@ -615,20 +792,23 @@ class TextRegionCNNTrainer:
             if self._config.max_patches_per_source is not None
             else None
         )
-        val_images, val_labels = self._patch_builder.extract_uint8_patches(
-            samples=val_samples,
-            patch_size=self._config.patch_size,
-            roi_padding_px=self._config.roi_padding_px,
-            negatives_per_image=self._config.negatives_per_image,
-            hard_negatives_per_image=self._config.hard_negatives_per_image,
-            max_negative_iou=self._config.max_negative_iou,
-            max_patches_per_source=val_cap,
-            seed=self._config.seed + 1,
-            augment_positives=False,
-            skip_unreadable=True,
-            io_workers=self._config.io_workers,
-            progress_interval=5000,
-            progress_label="val",
+        val_images, val_labels = (
+            self._patch_builder.extract_uint8_patches_divide_and_conquer(
+                samples=val_samples,
+                patch_size=self._config.patch_size,
+                roi_padding_px=self._config.roi_padding_px,
+                negatives_per_image=self._config.negatives_per_image,
+                hard_negatives_per_image=self._config.hard_negatives_per_image,
+                max_negative_iou=self._config.max_negative_iou,
+                max_patches_per_source=val_cap,
+                shard_size=self._config.patch_shard_size,
+                seed=self._config.seed + 1,
+                augment_positives=False,
+                skip_unreadable=True,
+                io_workers=self._config.io_workers,
+                progress_interval=5000,
+                progress_label="val",
+            )
         )
 
         train_loader = self._build_uint8_loader(
@@ -798,67 +978,7 @@ class TextRegionCNNTrainer:
 def load_dataset_splits_from_config(
     config: dict[str, Any],
 ) -> tuple[list[DatasetSample], list[DatasetSample], list[DatasetSample]]:
-    loader = ICDAR2015DatasetLoader()
-    raw_sources = config.get("datasets", [])
-    dataset_cfg = config.get("dataset", {})
-    seed = int(dataset_cfg.get("seed", 42))
-
-    split_sources: list[tuple[str, Path]] = []
-    train_only_sources: list[tuple[str, Path]] = []
-    max_samples_by_source: dict[str, int] = {}
-    format_by_source: dict[str, str] = {}
-
-    for entry in raw_sources:
-        root_path = Path(entry["root"])
-        if not root_path.exists():
-            continue
-        source_name = str(entry["name"])
-        source_pair = (source_name, root_path)
-        if entry.get("max_samples") is not None:
-            max_samples_by_source[source_name] = int(entry["max_samples"])
-        if entry.get("format") is not None:
-            format_by_source[source_name] = str(entry["format"])
-        if bool(entry.get("train_only", False)):
-            train_only_sources.append(source_pair)
-        else:
-            split_sources.append(source_pair)
-
-    if not split_sources and not train_only_sources:
-        raise FileNotFoundError("No configured dataset directories exist on disk")
-
-    train_samples: list[DatasetSample] = []
-    val_samples: list[DatasetSample] = []
-    test_samples: list[DatasetSample] = []
-
-    if split_sources:
-        samples = loader.load_multiple(
-            split_sources,
-            max_samples_by_source=max_samples_by_source or None,
-            format_by_source=format_by_source or None,
-            seed=seed,
-        )
-        assigned = loader.split_samples(
-            samples,
-            train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
-            val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
-            test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
-            seed=seed,
-        )
-        train_samples = [item for item in assigned if item.split == "train"]
-        val_samples = [item for item in assigned if item.split == "val"]
-        test_samples = [item for item in assigned if item.split == "test"]
-
-    if train_only_sources:
-        extra_samples = loader.load_multiple(
-            train_only_sources,
-            split="train",
-            max_samples_by_source=max_samples_by_source or None,
-            format_by_source=format_by_source or None,
-            seed=seed + 1000,
-        )
-        train_samples.extend(replace(item, split="train") for item in extra_samples)
-
-    return train_samples, val_samples, test_samples
+    return ICDAR2015DatasetLoader().load_splits_from_config(config)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
