@@ -267,6 +267,9 @@ class TextPatchDatasetBuilder:
         )
         shard_outputs: list[tuple[np.ndarray, np.ndarray]] = []
         total_shards = len(shards)
+        shard_progress_interval = (
+            min(progress_interval, 1000) if progress_interval > 0 else 0
+        )
         for idx, (shard_samples, shard_caps) in enumerate(
             zip(shards, shard_caps_list, strict=True)
         ):
@@ -288,7 +291,7 @@ class TextPatchDatasetBuilder:
                 source_patch_caps=shard_caps,
                 skip_unreadable=skip_unreadable,
                 io_workers=io_workers,
-                progress_interval=progress_interval,
+                progress_interval=shard_progress_interval,
                 progress_label=shard_label,
             )
             if len(shard_labels) > 0:
@@ -766,6 +769,11 @@ class TextRegionCNNTrainer:
         )
         device = torch.device(device_name)
 
+        print(
+            f"[train] Extracting patches from {len(train_samples)} images "
+            f"(shard_size={self._config.patch_shard_size})...",
+            flush=True,
+        )
         train_images, train_labels = (
             self._patch_builder.extract_uint8_patches_divide_and_conquer(
                 samples=train_samples,
@@ -791,6 +799,11 @@ class TextRegionCNNTrainer:
             max(1, self._config.max_patches_per_source // 5)
             if self._config.max_patches_per_source is not None
             else None
+        )
+        print(
+            f"[val] Extracting patches from {len(val_samples)} images "
+            f"(shard_size={self._config.patch_shard_size})...",
+            flush=True,
         )
         val_images, val_labels = (
             self._patch_builder.extract_uint8_patches_divide_and_conquer(
