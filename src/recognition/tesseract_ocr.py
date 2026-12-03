@@ -27,8 +27,10 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         tesseract_cmd: str | None = None,
         ocr_backend: Any | None = None,
         adaptive_psm: bool = True,
-        min_ocr_height: int = 48,
-        border_pad_px: int = 8,
+        min_ocr_height: int = 64,
+        border_pad_px: int = 12,
+        early_accept_confidence: float = 0.78,
+        disable_dictionary: bool = False,
     ) -> None:
         if not language.strip():
             raise ValueError("language must be a non-empty string")
@@ -38,6 +40,8 @@ class TesseractTextRecognizer(BaseTextRecognizer):
             raise ValueError("oem must be in [0, 3]")
         if not 0.0 <= min_confidence <= 1.0:
             raise ValueError("min_confidence must be in [0.0, 1.0]")
+        if not 0.0 <= early_accept_confidence <= 1.0:
+            raise ValueError("early_accept_confidence must be in [0.0, 1.0]")
         if min_ocr_height < 0 or border_pad_px < 0:
             raise ValueError("min_ocr_height and border_pad_px must be >= 0")
 
@@ -50,6 +54,8 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         self._adaptive_psm = adaptive_psm
         self._min_ocr_height = min_ocr_height
         self._border_pad_px = border_pad_px
+        self._early_accept_confidence = early_accept_confidence
+        self._disable_dictionary = disable_dictionary
 
     @property
     def name(self) -> str:
@@ -61,16 +67,24 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         prepared = self._prepare_ocr_roi(raw_gray)
         backend = self._resolve_backend()
 
+        best_text = ""
+        best_confidence = 0.0
+
         for candidate_psm in self._select_psm_candidates(height=height, width=width):
             text, confidence = self._run_tesseract_psm(
                 prepared=prepared,
                 backend=backend,
                 psm=candidate_psm,
             )
-            if text:
+            if self._is_better_candidate(text, confidence, best_text, best_confidence):
+                best_text, best_confidence = text, confidence
+            if text and confidence >= self._early_accept_confidence:
                 return (text, confidence)
 
-        if self._adaptive_psm:
+        if not self._adaptive_psm:
+            return (best_text, best_confidence)
+
+        if not best_text or best_confidence < 0.70:
             inner_crop = self._extract_inner_crop(raw_gray)
             if inner_crop is not None:
                 prepared_inner = self._prepare_ocr_roi(inner_crop)
@@ -80,9 +94,113 @@ class TesseractTextRecognizer(BaseTextRecognizer):
                         backend=backend,
                         psm=candidate_psm,
                     )
-                    if text:
+                    if self._is_better_candidate(
+                        text, confidence, best_text, best_confidence
+                    ):
+                        best_text, best_confidence = text, confidence
+                    if text and confidence >= self._early_accept_confidence:
                         return (text, confidence)
-        return ("", 0.0)
+
+        if (
+            best_confidence < self._early_accept_confidence
+            and float(np.ptp(raw_gray)) > 10.0
+        ):
+            stretched_gray = self._build_stretched_gray_roi(raw_gray)
+            prepared_stretched = self._prepare_ocr_roi(stretched_gray)
+            text, confidence = self._run_tesseract_psm(
+                prepared=prepared_stretched,
+                backend=backend,
+                psm=self._psm,
+                disable_dictionary=True,
+            )
+            if self._is_better_candidate(text, confidence, best_text, best_confidence):
+                best_text, best_confidence = text, confidence
+            if text and confidence >= self._early_accept_confidence:
+                return (text, confidence)
+
+            if not best_text or best_confidence < 0.72:
+                enhanced = self._build_enhanced_roi(raw_gray)
+                prepared_enhanced = self._prepare_ocr_roi(enhanced, pad_value=255)
+                otsu_psms = (
+                    (self._psm, 6) if not best_text and self._psm != 6 else (self._psm,)
+                )
+                for candidate_psm in otsu_psms:
+                    text, confidence = self._run_tesseract_psm(
+                        prepared=prepared_enhanced,
+                        backend=backend,
+                        psm=candidate_psm,
+                        disable_dictionary=True,
+                    )
+                    if self._is_better_candidate(
+                        text, confidence, best_text, best_confidence
+                    ):
+                        best_text, best_confidence = text, confidence
+                    if text and confidence >= self._early_accept_confidence:
+                        return (text, confidence)
+
+        return (best_text, best_confidence)
+
+    def _is_better_candidate(
+        self,
+        text: str,
+        confidence: float,
+        best_text: str,
+        best_confidence: float,
+    ) -> bool:
+        if not text:
+            return False
+        if not best_text:
+            return True
+        if confidence > best_confidence + 0.02:
+            return True
+        if abs(confidence - best_confidence) <= 0.02:
+            return len(text) > len(best_text)
+        return False
+
+    def _build_stretched_gray_roi(self, gray: np.ndarray) -> np.ndarray:
+        source = gray
+        if gray.shape[0] < 48:
+            source = cv2.GaussianBlur(
+                gray,
+                (3, 3),
+                sigmaX=0.55,
+                sigmaY=0.55,
+                borderType=cv2.BORDER_REFLECT,
+            )
+        float_img = source.astype(np.float32)
+        low = float(np.percentile(float_img, 2.0))
+        high = float(np.percentile(float_img, 98.0))
+        if high > low + 1e-3:
+            stretched = np.clip((float_img - low) / (high - low) * 255.0, 0.0, 255.0)
+        else:
+            stretched = float_img
+        stretched_u8 = np.rint(stretched).astype(np.uint8)
+        edge_pixels = np.concatenate(
+            [
+                stretched_u8[0, :],
+                stretched_u8[-1, :],
+                stretched_u8[:, 0],
+                stretched_u8[:, -1],
+            ]
+        )
+        if float(np.median(edge_pixels)) < 127.0:
+            return cv2.bitwise_not(stretched_u8)
+        return stretched_u8
+
+    def _build_enhanced_roi(self, gray: np.ndarray) -> np.ndarray:
+        stretched_u8 = self._build_stretched_gray_roi(gray)
+        _, binary = cv2.threshold(
+            stretched_u8, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
+        )
+
+        height, width = binary.shape[:2]
+        band_rows = max(2, int(round(height * 0.14)))
+        if width > 16 and height > band_rows * 2:
+            for row_idx in (*range(band_rows), *range(height - band_rows, height)):
+                dark_fraction = float(np.mean(binary[row_idx, :] < 128))
+                if dark_fraction > 0.60:
+                    binary[row_idx, :] = 255
+        return binary
 
     def _extract_inner_crop(self, gray: np.ndarray) -> np.ndarray | None:
         height, width = gray.shape[:2]
@@ -99,7 +217,9 @@ class TesseractTextRecognizer(BaseTextRecognizer):
             return None
         return gray[margin_y:y_end, margin_x:x_end]
 
-    def _prepare_ocr_roi(self, gray: np.ndarray) -> np.ndarray:
+    def _prepare_ocr_roi(
+        self, gray: np.ndarray, pad_value: int | None = None
+    ) -> np.ndarray:
         prepared = gray
         height, width = prepared.shape[:2]
         if self._min_ocr_height > 0 and height < self._min_ocr_height:
@@ -112,10 +232,13 @@ class TesseractTextRecognizer(BaseTextRecognizer):
                 interpolation=cv2.INTER_CUBIC,
             )
         if self._border_pad_px > 0:
-            edge_pixels = np.concatenate(
-                [prepared[0, :], prepared[-1, :], prepared[:, 0], prepared[:, -1]]
-            )
-            border_value = int(np.median(edge_pixels))
+            if pad_value is None:
+                edge_pixels = np.concatenate(
+                    [prepared[0, :], prepared[-1, :], prepared[:, 0], prepared[:, -1]]
+                )
+                border_value = int(np.median(edge_pixels))
+            else:
+                border_value = int(pad_value)
             prepared = cv2.copyMakeBorder(
                 prepared,
                 self._border_pad_px,
@@ -134,7 +257,7 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         ordered = (
             (6, 11, self._psm)
             if (height >= 36 and aspect_ratio < 3.5)
-            else (self._psm, 6, 11)
+            else (self._psm, 6)
         )
         unique: list[int] = []
         for candidate in ordered:
@@ -147,8 +270,16 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         prepared: np.ndarray,
         backend: Any,
         psm: int,
+        disable_dictionary: bool | None = None,
     ) -> tuple[str, float]:
         config = f"--oem {self._oem} --psm {psm}"
+        no_dawg = (
+            self._disable_dictionary
+            if disable_dictionary is None
+            else disable_dictionary
+        )
+        if no_dawg:
+            config = f"{config} -c load_system_dawg=0 -c load_freq_dawg=0"
         data = backend.image_to_data(
             prepared,
             lang=self._language,

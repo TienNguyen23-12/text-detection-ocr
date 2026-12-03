@@ -386,7 +386,7 @@ class MainWindow(_WindowBase):
         )
         if not selected:
             return
-        image = load_image_bgr(selected, max_side=1600, min_side=1200)
+        image = load_image_bgr(selected, max_side=2200, min_side=1200)
         if image is None:
             QMessageBox.warning(self, "Lỗi đọc ảnh", f"Không thể đọc ảnh: {selected}")
             return

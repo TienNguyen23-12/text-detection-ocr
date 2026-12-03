@@ -382,25 +382,8 @@ def main(argv: list[str] | None = None) -> int:
     config = load_merged_config(args.base_config, override_config_path=override_cfg)
 
     loader = ICDAR2015DatasetLoader()
-    raw_sources = config.get("datasets", [])
-    sources = [
-        (str(entry["name"]), Path(entry["root"]))
-        for entry in raw_sources
-        if Path(entry["root"]).exists()
-    ]
-    if not sources:
-        raise FileNotFoundError("No configured dataset directories exist on disk")
-
-    all_samples = loader.load_multiple(sources)
-    dataset_cfg = config.get("dataset", {})
-    assigned = loader.split_samples(
-        all_samples,
-        train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
-        val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
-        test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
-        seed=int(dataset_cfg.get("seed", 42)),
-    )
-    test_samples = [item for item in assigned if item.split == "test"] or assigned
+    train_samples, val_samples, test_samples = loader.load_splits_from_config(config)
+    test_samples = test_samples or val_samples or train_samples
 
     iou_threshold = float(config.get("evaluation", {}).get("iou_threshold", 0.5))
     language = str(config.get("recognition", {}).get("language", "eng"))

@@ -6,7 +6,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.evaluation.dataset import ICDAR2015DatasetLoader
+from src.core.models import BoundingBox
+from src.evaluation.dataset import (
+    DataCleanConfig,
+    DatasetSample,
+    ICDAR2015DatasetLoader,
+    TextAnnotation,
+)
 from src.preprocessing.augmentation import DocumentAugmentor
 
 
@@ -362,6 +368,225 @@ class ICDAR2015DatasetLoaderTests(unittest.TestCase):
         self.assertNotIn(corrupt, sizes)
         self.assertEqual(sizes[paths[0]], (40, 24))
         self.assertEqual(sizes[paths[1]], (40, 25))
+
+    def test_clean_samples_divide_and_conquer_clips_filters_and_merges(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_img_a = root / "valid_a.png"
+            valid_img_b = root / "valid_b.png"
+            empty_img = root / "empty.png"
+            for path in (valid_img_a, valid_img_b, empty_img):
+                cv2.imwrite(str(path), np.full((60, 120, 3), 210, dtype=np.uint8))
+
+            missing_img = root / "missing.png"
+            sample_a_dup_small = DatasetSample(
+                image_path=valid_img_a,
+                gt_path=None,
+                split="unassigned",
+                width=120,
+                height=60,
+                extension=".png",
+                annotations=[
+                    TextAnnotation(
+                        box=BoundingBox(x_min=-5, y_min=-3, x_max=150, y_max=70),
+                        transcription=" CLIPPED ",
+                        legible=True,
+                    ),
+                    TextAnnotation(
+                        box=BoundingBox(x_min=10, y_min=10, x_max=11, y_max=11),
+                        transcription="TINY",
+                        legible=True,
+                    ),
+                ],
+                source="icdar2015",
+            )
+            sample_a_dup_rich = DatasetSample(
+                image_path=valid_img_a,
+                gt_path=None,
+                split="unassigned",
+                width=120,
+                height=60,
+                extension=".png",
+                annotations=[
+                    TextAnnotation(
+                        box=BoundingBox(x_min=-5, y_min=-3, x_max=150, y_max=70),
+                        transcription="CLIPPED",
+                        legible=True,
+                    ),
+                    TextAnnotation(
+                        box=BoundingBox(x_min=20, y_min=20, x_max=60, y_max=40),
+                        transcription="SECOND",
+                        legible=True,
+                    ),
+                ],
+                source="icdar2015",
+            )
+            sample_b = DatasetSample(
+                image_path=valid_img_b,
+                gt_path=None,
+                split="unassigned",
+                width=120,
+                height=60,
+                extension=".png",
+                annotations=[
+                    TextAnnotation(
+                        box=BoundingBox(x_min=10, y_min=10, x_max=50, y_max=30),
+                        transcription="OK",
+                        legible=True,
+                    )
+                ],
+                source="sroie2019",
+            )
+            sample_empty = DatasetSample(
+                image_path=empty_img,
+                gt_path=None,
+                split="unassigned",
+                width=120,
+                height=60,
+                extension=".png",
+                annotations=[
+                    TextAnnotation(
+                        box=BoundingBox(x_min=5, y_min=5, x_max=6, y_max=6),
+                        transcription="TOO_SMALL",
+                        legible=True,
+                    )
+                ],
+                source="icdar2015",
+            )
+            sample_missing = DatasetSample(
+                image_path=missing_img,
+                gt_path=None,
+                split="unassigned",
+                width=120,
+                height=60,
+                extension=".png",
+                annotations=[
+                    TextAnnotation(
+                        box=BoundingBox(x_min=10, y_min=10, x_max=50, y_max=30),
+                        transcription="GHOST",
+                        legible=True,
+                    )
+                ],
+                source="icdar2015",
+            )
+
+            raw_samples = [
+                sample_a_dup_small,
+                sample_empty,
+                sample_b,
+                sample_missing,
+                sample_a_dup_rich,
+            ]
+            loader = ICDAR2015DatasetLoader()
+            sharded_clean = loader.clean_samples(
+                raw_samples,
+                config=DataCleanConfig(
+                    shard_size=2,
+                    min_box_size=2,
+                    drop_empty_annotations=True,
+                    deduplicate=True,
+                    io_workers=2,
+                ),
+            )
+            single_clean = loader.clean_samples(
+                raw_samples,
+                config=DataCleanConfig(
+                    shard_size=100,
+                    min_box_size=2,
+                    drop_empty_annotations=True,
+                    deduplicate=True,
+                    io_workers=1,
+                ),
+            )
+
+        self.assertEqual(sharded_clean, single_clean)
+        self.assertEqual(len(sharded_clean), 2)
+        first = sharded_clean[0]
+        self.assertEqual(first.source, "icdar2015")
+        self.assertEqual(len(first.annotations), 2)
+        clipped_box = first.annotations[0].box
+        self.assertEqual((clipped_box.x_min, clipped_box.y_min), (0, 0))
+        self.assertEqual((clipped_box.x_max, clipped_box.y_max), (120, 60))
+        self.assertEqual(sharded_clean[1].source, "sroie2019")
+
+    def test_split_two_stage_80_20_then_90_10_stratifies_and_is_disjoint(self) -> None:
+        samples: list[DatasetSample] = []
+        for idx in range(100):
+            samples.append(
+                DatasetSample(
+                    image_path=Path(f"icdar_{idx:03d}.png"),
+                    gt_path=None,
+                    split="unassigned",
+                    width=100,
+                    height=50,
+                    extension=".png",
+                    annotations=[],
+                    source="icdar2015",
+                )
+            )
+        for idx in range(50):
+            samples.append(
+                DatasetSample(
+                    image_path=Path(f"sroie_{idx:03d}.png"),
+                    gt_path=None,
+                    split="unassigned",
+                    width=100,
+                    height=50,
+                    extension=".png",
+                    annotations=[],
+                    source="sroie2019",
+                )
+            )
+
+        loader = ICDAR2015DatasetLoader()
+        split_a = loader.split_two_stage(
+            samples,
+            train_pool_ratio=0.8,
+            train_from_pool_ratio=0.9,
+            seed=42,
+            stratify_by_source=True,
+        )
+        split_b = loader.split_two_stage(
+            samples,
+            train_pool_ratio=0.8,
+            train_from_pool_ratio=0.9,
+            seed=42,
+            stratify_by_source=True,
+        )
+        self.assertEqual(split_a, split_b)
+
+        train_set = {s.image_path.name for s in split_a if s.split == "train"}
+        val_set = {s.image_path.name for s in split_a if s.split == "val"}
+        test_set = {s.image_path.name for s in split_a if s.split == "test"}
+
+        self.assertEqual(len(train_set), 108)
+        self.assertEqual(len(val_set), 12)
+        self.assertEqual(len(test_set), 30)
+        self.assertTrue(train_set.isdisjoint(val_set))
+        self.assertTrue(train_set.isdisjoint(test_set))
+        self.assertTrue(val_set.isdisjoint(test_set))
+
+        icdar_counts = {
+            split_name: sum(
+                1 for s in split_a if s.source == "icdar2015" and s.split == split_name
+            )
+            for split_name in ("train", "val", "test")
+        }
+        sroie_counts = {
+            split_name: sum(
+                1 for s in split_a if s.source == "sroie2019" and s.split == split_name
+            )
+            for split_name in ("train", "val", "test")
+        }
+        self.assertEqual(icdar_counts, {"train": 72, "val": 8, "test": 20})
+        self.assertEqual(sroie_counts, {"train": 36, "val": 4, "test": 10})
+
+        with self.assertRaises(ValueError):
+            loader.split_two_stage(samples, train_pool_ratio=1.2)
+        with self.assertRaises(ValueError):
+            loader.split_two_stage(samples, train_from_pool_ratio=-0.1)
 
 
 class DocumentAugmentorTests(unittest.TestCase):

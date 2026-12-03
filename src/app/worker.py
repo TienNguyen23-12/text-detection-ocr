@@ -33,7 +33,6 @@ from src.preprocessing import (
     AdaptiveBlurSharpnessPreprocessor,
     ClaheContrastPreprocessor,
     DeskewPreprocessor,
-    UnsharpMaskPreprocessor,
 )
 from src.recognition import CharacterCNNRecognizer, TesseractTextRecognizer
 
@@ -207,10 +206,13 @@ class PipelineFactory:
 
     def build_dip_preprocessors(self) -> list[BasePreprocessor]:
         return [
-            AdaptiveBlurSharpnessPreprocessor(),
-            ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
-            UnsharpMaskPreprocessor(sigma=1.0, weight_k=0.8),
             DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
+            AdaptiveBlurSharpnessPreprocessor(
+                blur_laplacian_threshold=160.0,
+                deblur_sigma=1.0,
+                deblur_weight_k=0.85,
+            ),
+            ClaheContrastPreprocessor(clip_limit=1.5, tile_grid_size=(8, 8)),
         ]
 
     def build_roi_preprocessors(self) -> list[BasePreprocessor]:
@@ -322,7 +324,7 @@ class PipelineFactory:
             detector=detector,
             recognizer=recognizer,
             roi_preprocessors=roi_preprocessors,
-            roi_padding_px=4,
+            roi_padding_px=2,
         )
 
 

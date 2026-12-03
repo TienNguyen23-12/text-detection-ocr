@@ -6,7 +6,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from PIL import Image
 
@@ -45,6 +45,251 @@ class DatasetSummary:
     min_height: int
     max_height: int
     source_counts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DataCleanConfig:
+    shard_size: int = 2000
+    min_box_size: int = 2
+    drop_empty_annotations: bool = True
+    deduplicate: bool = True
+    io_workers: int = 8
+
+    def __post_init__(self) -> None:
+        if self.shard_size <= 0:
+            raise ValueError("shard_size must be > 0")
+        if self.min_box_size < 1:
+            raise ValueError("min_box_size must be >= 1")
+        if self.io_workers <= 0:
+            raise ValueError("io_workers must be > 0")
+
+    @classmethod
+    def from_config_dict(cls, config: dict[str, Any]) -> "DataCleanConfig":
+        dataset_cfg = config.get("dataset", {})
+        training_cfg = config.get("training", {})
+        return cls(
+            shard_size=int(dataset_cfg.get("clean_shard_size", 2000)),
+            min_box_size=int(dataset_cfg.get("min_box_size", 2)),
+            drop_empty_annotations=bool(
+                dataset_cfg.get("drop_empty_annotations", True)
+            ),
+            deduplicate=bool(dataset_cfg.get("deduplicate", True)),
+            io_workers=int(
+                dataset_cfg.get("clean_workers", training_cfg.get("io_workers", 8))
+            ),
+        )
+
+
+class DatasetCleaner:
+    def clean_divide_and_conquer(
+        self,
+        samples: list[DatasetSample],
+        config: DataCleanConfig | None = None,
+    ) -> list[DatasetSample]:
+        if not samples:
+            return []
+        active_cfg = config if config is not None else DataCleanConfig()
+        shards = self._divide_shards(samples, active_cfg.shard_size)
+        if len(shards) > 1 and active_cfg.io_workers > 1:
+            with ThreadPoolExecutor(max_workers=active_cfg.io_workers) as executor:
+                cleaned_shards = list(
+                    executor.map(
+                        lambda shard: self._clean_shard(shard, active_cfg),
+                        shards,
+                    )
+                )
+        else:
+            cleaned_shards = [self._clean_shard(shard, active_cfg) for shard in shards]
+        return self._merge_shard_tree(
+            cleaned_shards, deduplicate=active_cfg.deduplicate
+        )
+
+    def _divide_shards(
+        self,
+        samples: list[DatasetSample],
+        shard_size: int,
+    ) -> list[list[DatasetSample]]:
+        if not samples:
+            return []
+        if len(samples) <= shard_size:
+            return [samples]
+        mid = len(samples) // 2
+        return self._divide_shards(samples[:mid], shard_size) + self._divide_shards(
+            samples[mid:], shard_size
+        )
+
+    def _clean_shard(
+        self,
+        shard: list[DatasetSample],
+        config: DataCleanConfig,
+    ) -> list[DatasetSample]:
+        cleaned: list[DatasetSample] = []
+        seen_index: dict[tuple[str, str], int] = {}
+        for sample in shard:
+            cleaned_sample = self._clean_single_sample(sample, config)
+            if cleaned_sample is None:
+                continue
+            if config.deduplicate:
+                dedup_key = (
+                    cleaned_sample.source,
+                    self._normalized_path_key(cleaned_sample.image_path),
+                )
+                existing_idx = seen_index.get(dedup_key)
+                if existing_idx is not None:
+                    if len(cleaned_sample.annotations) > len(
+                        cleaned[existing_idx].annotations
+                    ):
+                        cleaned[existing_idx] = cleaned_sample
+                    continue
+                seen_index[dedup_key] = len(cleaned)
+            cleaned.append(cleaned_sample)
+        cleaned.sort(key=self._sample_sort_key)
+        return cleaned
+
+    def _clean_single_sample(
+        self,
+        sample: DatasetSample,
+        config: DataCleanConfig,
+    ) -> DatasetSample | None:
+        if sample.width <= 0 or sample.height <= 0:
+            return None
+        if not sample.image_path.is_file():
+            return None
+        cleaned_annotations: list[TextAnnotation] = []
+        for ann in sample.annotations:
+            cleaned_ann = self._clean_annotation(
+                ann,
+                width=sample.width,
+                height=sample.height,
+                min_box_size=config.min_box_size,
+            )
+            if cleaned_ann is not None:
+                cleaned_annotations.append(cleaned_ann)
+        if config.drop_empty_annotations and not cleaned_annotations:
+            return None
+        return replace(sample, annotations=cleaned_annotations)
+
+    def _clean_annotation(
+        self,
+        ann: TextAnnotation,
+        width: int,
+        height: int,
+        min_box_size: int,
+    ) -> TextAnnotation | None:
+        x_min = max(0, min(width, int(ann.box.x_min)))
+        y_min = max(0, min(height, int(ann.box.y_min)))
+        x_max = max(0, min(width, int(ann.box.x_max)))
+        y_max = max(0, min(height, int(ann.box.y_max)))
+        if (x_max - x_min) < min_box_size or (y_max - y_min) < min_box_size:
+            return None
+        polygon = None
+        if ann.box.polygon is not None:
+            polygon = tuple(
+                (max(0, min(width, int(px))), max(0, min(height, int(py))))
+                for px, py in ann.box.polygon
+            )
+        else:
+            polygon = (
+                (x_min, y_min),
+                (x_max, y_min),
+                (x_max, y_max),
+                (x_min, y_max),
+            )
+        return TextAnnotation(
+            box=BoundingBox(
+                x_min=x_min,
+                y_min=y_min,
+                x_max=x_max,
+                y_max=y_max,
+                confidence=ann.box.confidence,
+                polygon=polygon,
+            ),
+            transcription=ann.transcription.strip(),
+            legible=ann.legible,
+        )
+
+    def _merge_shard_tree(
+        self,
+        shards: list[list[DatasetSample]],
+        deduplicate: bool,
+    ) -> list[DatasetSample]:
+        if not shards:
+            return []
+        if len(shards) == 1:
+            return shards[0]
+        mid = len(shards) // 2
+        left = self._merge_shard_tree(shards[:mid], deduplicate=deduplicate)
+        right = self._merge_shard_tree(shards[mid:], deduplicate=deduplicate)
+        return self._merge_two_sorted_shards(left, right, deduplicate=deduplicate)
+
+    def _merge_two_sorted_shards(
+        self,
+        left: list[DatasetSample],
+        right: list[DatasetSample],
+        deduplicate: bool,
+    ) -> list[DatasetSample]:
+        merged: list[DatasetSample] = []
+        seen_index: dict[tuple[str, str], int] = {}
+        idx_left = 0
+        idx_right = 0
+        len_left = len(left)
+        len_right = len(right)
+
+        while idx_left < len_left and idx_right < len_right:
+            if self._sample_sort_key(left[idx_left]) <= self._sample_sort_key(
+                right[idx_right]
+            ):
+                candidate = left[idx_left]
+                idx_left += 1
+            else:
+                candidate = right[idx_right]
+                idx_right += 1
+            self._append_merged_candidate(
+                merged, seen_index, candidate, deduplicate=deduplicate
+            )
+
+        while idx_left < len_left:
+            self._append_merged_candidate(
+                merged, seen_index, left[idx_left], deduplicate=deduplicate
+            )
+            idx_left += 1
+
+        while idx_right < len_right:
+            self._append_merged_candidate(
+                merged, seen_index, right[idx_right], deduplicate=deduplicate
+            )
+            idx_right += 1
+
+        return merged
+
+    def _append_merged_candidate(
+        self,
+        merged: list[DatasetSample],
+        seen_index: dict[tuple[str, str], int],
+        candidate: DatasetSample,
+        deduplicate: bool,
+    ) -> None:
+        if deduplicate:
+            dedup_key = (
+                candidate.source,
+                self._normalized_path_key(candidate.image_path),
+            )
+            existing_idx = seen_index.get(dedup_key)
+            if existing_idx is not None:
+                if len(candidate.annotations) > len(merged[existing_idx].annotations):
+                    merged[existing_idx] = candidate
+                return
+            seen_index[dedup_key] = len(merged)
+        merged.append(candidate)
+
+    def _normalized_path_key(self, image_path: Path) -> str:
+        try:
+            return str(image_path.resolve())
+        except OSError:
+            return str(image_path)
+
+    def _sample_sort_key(self, sample: DatasetSample) -> tuple[str, str, str]:
+        return (sample.source, sample.image_path.name, str(sample.image_path))
 
 
 class ICDAR2015DatasetLoader:
@@ -733,6 +978,184 @@ class ICDAR2015DatasetLoader:
             transcription=transcription,
             legible=legible,
         )
+
+    def clean_samples(
+        self,
+        samples: list[DatasetSample],
+        config: DataCleanConfig | None = None,
+    ) -> list[DatasetSample]:
+        return DatasetCleaner().clean_divide_and_conquer(samples, config=config)
+
+    def split_two_stage(
+        self,
+        samples: list[DatasetSample],
+        train_pool_ratio: float = 0.8,
+        train_from_pool_ratio: float = 0.9,
+        seed: int = 42,
+        stratify_by_source: bool = True,
+    ) -> list[DatasetSample]:
+        if not 0.0 <= train_pool_ratio <= 1.0:
+            raise ValueError(
+                f"train_pool_ratio must be in [0.0, 1.0], got {train_pool_ratio}"
+            )
+        if not 0.0 <= train_from_pool_ratio <= 1.0:
+            raise ValueError(
+                "train_from_pool_ratio must be in [0.0, 1.0], "
+                f"got {train_from_pool_ratio}"
+            )
+        if not samples:
+            return []
+
+        if stratify_by_source:
+            groups: dict[str, list[DatasetSample]] = {}
+            for sample in samples:
+                groups.setdefault(sample.source, []).append(sample)
+        else:
+            groups = {"__all__": list(samples)}
+
+        assigned: list[DatasetSample] = []
+        for group_idx, source_key in enumerate(sorted(groups.keys())):
+            ordered = sorted(
+                groups[source_key],
+                key=lambda item: (
+                    item.source,
+                    item.image_path.name,
+                    str(item.image_path),
+                ),
+            )
+            rng_stage1 = random.Random(seed + group_idx * 17)
+            rng_stage1.shuffle(ordered)
+
+            train_pool_count = self._compute_split_count(len(ordered), train_pool_ratio)
+            train_pool = ordered[:train_pool_count]
+            test_items = ordered[train_pool_count:]
+
+            rng_stage2 = random.Random(seed + 10000 + group_idx * 17)
+            rng_stage2.shuffle(train_pool)
+
+            train_count = self._compute_split_count(
+                len(train_pool), train_from_pool_ratio
+            )
+            train_items = train_pool[:train_count]
+            val_items = train_pool[train_count:]
+
+            assigned.extend(replace(item, split="train") for item in train_items)
+            assigned.extend(replace(item, split="val") for item in val_items)
+            assigned.extend(replace(item, split="test") for item in test_items)
+
+        return assigned
+
+    def _compute_split_count(self, total: int, primary_ratio: float) -> int:
+        if total <= 0 or primary_ratio <= 0.0:
+            return 0
+        if primary_ratio >= 1.0:
+            return total
+        count = round(total * primary_ratio)
+        if total >= 2:
+            return max(1, min(total - 1, count))
+        return count
+
+    def load_splits_from_config(
+        self,
+        config: dict[str, Any],
+    ) -> tuple[list[DatasetSample], list[DatasetSample], list[DatasetSample]]:
+        raw_sources = config.get("datasets", [])
+        dataset_cfg = config.get("dataset", {})
+        seed = int(dataset_cfg.get("seed", 42))
+        clean_enabled = bool(dataset_cfg.get("clean_enabled", True))
+        clean_cfg = DataCleanConfig.from_config_dict(config)
+
+        split_sources: list[tuple[str, Path]] = []
+        train_only_sources: list[tuple[str, Path]] = []
+        max_samples_by_source: dict[str, int] = {}
+        format_by_source: dict[str, str] = {}
+
+        for entry in raw_sources:
+            root_path = Path(entry["root"])
+            if not root_path.exists():
+                continue
+            source_name = str(entry["name"])
+            source_pair = (source_name, root_path)
+            if entry.get("max_samples") is not None:
+                max_samples_by_source[source_name] = int(entry["max_samples"])
+            if entry.get("format") is not None:
+                format_by_source[source_name] = str(entry["format"])
+            if bool(entry.get("train_only", False)):
+                train_only_sources.append(source_pair)
+            else:
+                split_sources.append(source_pair)
+
+        if not split_sources and not train_only_sources:
+            raise FileNotFoundError("No configured dataset directories exist on disk")
+
+        train_samples: list[DatasetSample] = []
+        val_samples: list[DatasetSample] = []
+        test_samples: list[DatasetSample] = []
+
+        if split_sources:
+            raw_loaded = self.load_multiple(
+                split_sources,
+                max_samples_by_source=max_samples_by_source or None,
+                format_by_source=format_by_source or None,
+                seed=seed,
+            )
+            cleaned = (
+                self.clean_samples(raw_loaded, config=clean_cfg)
+                if clean_enabled
+                else raw_loaded
+            )
+            split_mode = dataset_cfg.get("split_mode")
+            has_legacy_ratios = (
+                "train_ratio" in dataset_cfg
+                and "train_pool_ratio" not in dataset_cfg
+                and split_mode is None
+            )
+            if split_mode == "direct" or has_legacy_ratios:
+                assigned = self.split_samples(
+                    cleaned,
+                    train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
+                    val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
+                    test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
+                    seed=seed,
+                )
+            else:
+                train_pool_ratio = float(dataset_cfg.get("train_pool_ratio", 0.8))
+                if (
+                    "test_ratio" in dataset_cfg
+                    and "train_pool_ratio" not in dataset_cfg
+                ):
+                    train_pool_ratio = 1.0 - float(dataset_cfg["test_ratio"])
+                assigned = self.split_two_stage(
+                    cleaned,
+                    train_pool_ratio=train_pool_ratio,
+                    train_from_pool_ratio=float(
+                        dataset_cfg.get("train_from_pool_ratio", 0.9)
+                    ),
+                    seed=seed,
+                    stratify_by_source=bool(
+                        dataset_cfg.get("stratify_by_source", True)
+                    ),
+                )
+            train_samples = [item for item in assigned if item.split == "train"]
+            val_samples = [item for item in assigned if item.split == "val"]
+            test_samples = [item for item in assigned if item.split == "test"]
+
+        if train_only_sources:
+            extra_raw = self.load_multiple(
+                train_only_sources,
+                split="train",
+                max_samples_by_source=max_samples_by_source or None,
+                format_by_source=format_by_source or None,
+                seed=seed + 1000,
+            )
+            extra_cleaned = (
+                self.clean_samples(extra_raw, config=clean_cfg)
+                if clean_enabled
+                else extra_raw
+            )
+            train_samples.extend(replace(item, split="train") for item in extra_cleaned)
+
+        return train_samples, val_samples, test_samples
 
     def split_samples(
         self,

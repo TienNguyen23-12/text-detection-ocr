@@ -161,6 +161,11 @@ class PipelineFactoryAndHelperTests(unittest.TestCase):
     @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
     def test_build_hybrid_cnn_preset(self) -> None:
         factory = PipelineFactory()
+        preprocessors = factory.build_dip_preprocessors()
+        self.assertEqual(
+            [item.name for item in preprocessors],
+            ["deskew", "adaptive_restore", "clahe"],
+        )
         pipeline = factory.build_pipeline(
             "dip_deep_cnn",
             recognizer_kind="character_cnn",

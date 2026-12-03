@@ -6,6 +6,8 @@ from src.evaluation.benchmark import (
     build_default_benchmark_pipelines,
 )
 from src.evaluation.dataset import (
+    DataCleanConfig,
+    DatasetCleaner,
     DatasetSample,
     DatasetSummary,
     ICDAR2015DatasetLoader,
@@ -29,6 +31,8 @@ __all__ = [
     "BenchmarkRunResult",
     "BenchmarkRunner",
     "DIPStepVisualizer",
+    "DataCleanConfig",
+    "DatasetCleaner",
     "DatasetSample",
     "DatasetSummary",
     "ICDAR2015DatasetLoader",

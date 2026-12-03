@@ -2,7 +2,12 @@ from time import perf_counter
 
 import numpy as np
 
-from src.core.image_utils import crop_bounding_box, draw_ocr_overlay, validate_image
+from src.core.image_utils import (
+    crop_bounding_box,
+    draw_ocr_overlay,
+    sort_boxes_reading_order,
+    validate_image,
+)
 from src.core.interfaces import BasePreprocessor, BaseTextDetector, BaseTextRecognizer
 from src.core.models import (
     BoundingBox,
@@ -35,7 +40,7 @@ class TextDetectionOCRPipeline:
         preprocessed = self._apply_preprocessors(
             image, self._preprocessors, "preprocess", artifacts
         )
-        boxes = self._detector.detect(preprocessed)
+        boxes = sort_boxes_reading_order(self._detector.detect(preprocessed))
         recognitions = self._recognize_boxes(preprocessed, boxes, artifacts)
 
         overlay = draw_ocr_overlay(preprocessed, recognitions)

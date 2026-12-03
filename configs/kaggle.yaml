@@ -56,9 +56,16 @@ feedback_sync:
   auto_trigger_training: true
 
 dataset:
-  train_ratio: 0.7
-  val_ratio: 0.15
-  test_ratio: 0.15
+  split_mode: two_stage
+  train_pool_ratio: 0.8
+  train_from_pool_ratio: 0.9
+  test_ratio: 0.2
+  stratify_by_source: true
+  clean_enabled: true
+  clean_shard_size: 2000
+  min_box_size: 2
+  drop_empty_annotations: true
+  deduplicate: true
   seed: 42
 
 training:
@@ -70,5 +77,6 @@ training:
   negatives_per_image: 4
   hard_negatives_per_image: 2
   max_patches_per_source: 150000
+  patch_shard_size: 2000
   num_workers: 0
   io_workers: 8

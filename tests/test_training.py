@@ -96,10 +96,14 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(training_cfg.batch_size, 128)
         self.assertEqual(training_cfg.hard_negatives_per_image, 2)
         self.assertEqual(training_cfg.max_patches_per_source, 150000)
+        self.assertEqual(training_cfg.patch_shard_size, 2000)
         self.assertEqual(training_cfg.num_workers, 0)
         self.assertEqual(training_cfg.io_workers, 8)
         self.assertEqual(training_cfg.patch_size, (32, 64))
         self.assertEqual(training_cfg.seed, 42)
+        self.assertEqual(merged["dataset"]["split_mode"], "two_stage")
+        self.assertAlmostEqual(merged["dataset"]["train_pool_ratio"], 0.8)
+        self.assertAlmostEqual(merged["dataset"]["train_from_pool_ratio"], 0.9)
 
     def test_load_dataset_splits_from_config_splits_local_datasets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -131,6 +135,93 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertEqual(len(train_samples), 3)
         self.assertEqual(len(val_samples), 2)
         self.assertEqual(len(test_samples), 1)
+
+    def test_load_dataset_splits_from_config_cleans_and_splits_two_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            icdar_img_dir = root / "icdar" / "images"
+            icdar_gt_dir = root / "icdar" / "gt"
+            icdar_img_dir.mkdir(parents=True)
+            icdar_gt_dir.mkdir(parents=True)
+            for idx in range(20):
+                image = np.full((100, 180, 3), 240, dtype=np.uint8)
+                cv2.imwrite(str(icdar_img_dir / f"img_{idx:02d}.png"), image)
+                (icdar_gt_dir / f"gt_img_{idx:02d}.txt").write_text(
+                    "10,10,80,10,80,40,10,40,HELLO\n", encoding="utf-8"
+                )
+
+            cv2.imwrite(
+                str(icdar_img_dir / "img_empty.png"),
+                np.full((100, 180, 3), 240, dtype=np.uint8),
+            )
+            (icdar_gt_dir / "gt_img_empty.txt").write_text(
+                "10,10,10,10,10,10,10,10,DEGENERATE\n", encoding="utf-8"
+            )
+
+            sroie_img_dir = root / "sroie" / "img"
+            sroie_box_dir = root / "sroie" / "box"
+            sroie_img_dir.mkdir(parents=True)
+            sroie_box_dir.mkdir(parents=True)
+            for idx in range(10):
+                image = np.full((100, 180, 3), 235, dtype=np.uint8)
+                cv2.imwrite(str(sroie_img_dir / f"receipt_{idx:02d}.jpg"), image)
+                (sroie_box_dir / f"receipt_{idx:02d}.txt").write_text(
+                    "12,12,90,12,90,42,12,42,TOTAL\n", encoding="utf-8"
+                )
+
+            fb_img_dir = root / "feedback" / "images"
+            fb_gt_dir = root / "feedback" / "gt"
+            fb_img_dir.mkdir(parents=True)
+            fb_gt_dir.mkdir(parents=True)
+            for idx in range(2):
+                image = np.full((100, 180, 3), 230, dtype=np.uint8)
+                cv2.imwrite(str(fb_img_dir / f"fb_{idx}.png"), image)
+                (fb_gt_dir / f"gt_fb_{idx}.txt").write_text(
+                    "10,10,70,10,70,40,10,40,FB\n", encoding="utf-8"
+                )
+
+            cfg = {
+                "datasets": [
+                    {"name": "icdar2015", "root": str(root / "icdar")},
+                    {"name": "sroie2019", "root": str(root / "sroie")},
+                    {
+                        "name": "feedback",
+                        "root": str(root / "feedback"),
+                        "train_only": True,
+                    },
+                ],
+                "dataset": {
+                    "split_mode": "two_stage",
+                    "train_pool_ratio": 0.8,
+                    "train_from_pool_ratio": 0.9,
+                    "stratify_by_source": True,
+                    "clean_enabled": True,
+                    "clean_shard_size": 4,
+                    "min_box_size": 2,
+                    "drop_empty_annotations": True,
+                    "seed": 42,
+                },
+            }
+            train_samples, val_samples, test_samples = load_dataset_splits_from_config(
+                cfg
+            )
+
+        self.assertEqual(len(train_samples), 23)
+        self.assertEqual(len(val_samples), 3)
+        self.assertEqual(len(test_samples), 6)
+        self.assertTrue(
+            all(
+                item.image_path.name != "img_empty.png"
+                for item in train_samples + val_samples + test_samples
+            )
+        )
+        self.assertEqual(
+            sum(1 for item in train_samples if item.source == "feedback"), 2
+        )
+        self.assertEqual(sum(1 for item in val_samples if item.source == "feedback"), 0)
+        self.assertEqual(
+            sum(1 for item in test_samples if item.source == "feedback"), 0
+        )
 
 
 class PatchExtractionAndArtifactTests(unittest.TestCase):
@@ -244,6 +335,72 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
 
         self.assertTrue(np.array_equal(seq_x, par_x))
         self.assertTrue(np.array_equal(seq_y, par_y))
+
+    def test_extract_uint8_patches_divide_and_conquer_shards_and_merges(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            samples: list[DatasetSample] = []
+            for idx in range(6):
+                sample = _write_synthetic_sample(
+                    tmp_root,
+                    f"icdar_{idx}",
+                    "TEXT",
+                    BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60),
+                )
+                samples.append(sample)
+            for idx in range(4):
+                sample = _write_synthetic_sample(
+                    tmp_root,
+                    f"sroie_{idx}",
+                    "TOTAL",
+                    BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60),
+                )
+                samples.append(
+                    DatasetSample(
+                        image_path=sample.image_path,
+                        gt_path=sample.gt_path,
+                        split="train",
+                        width=sample.width,
+                        height=sample.height,
+                        extension=sample.extension,
+                        annotations=sample.annotations,
+                        source="sroie2019",
+                    )
+                )
+
+            builder = TextPatchDatasetBuilder()
+            captured = io.StringIO()
+            with redirect_stdout(captured):
+                images_a, labels_a = builder.extract_uint8_patches_divide_and_conquer(
+                    samples=samples,
+                    patch_size=(32, 64),
+                    negatives_per_image=1,
+                    max_patches_per_source=6,
+                    shard_size=3,
+                    seed=42,
+                    progress_interval=0,
+                    progress_label="train",
+                )
+            images_b, labels_b = builder.extract_uint8_patches_divide_and_conquer(
+                samples=samples,
+                patch_size=(32, 64),
+                negatives_per_image=1,
+                max_patches_per_source=6,
+                shard_size=3,
+                seed=42,
+                progress_interval=0,
+                progress_label=None,
+            )
+
+        output = captured.getvalue()
+        self.assertIn("[train] Merged 4 shards -> 12 patches", output)
+        self.assertEqual(images_a.dtype, np.uint8)
+        self.assertEqual(images_a.shape, (12, 1, 32, 64))
+        self.assertEqual(labels_a.shape, (12,))
+        self.assertTrue(np.array_equal(images_a, images_b))
+        self.assertTrue(np.array_equal(labels_a, labels_b))
 
     def test_save_history_csv_writes_expected_columns_and_rows(self) -> None:
         history = [
