@@ -4,7 +4,7 @@ from typing import Any, ClassVar
 import cv2
 import numpy as np
 
-from src.core.image_utils import ensure_bgr
+from src.core.image_utils import ensure_bgr, sort_boxes_reading_order
 from src.core.interfaces import BaseTextDetector
 from src.core.models import BoundingBox
 
@@ -98,7 +98,7 @@ class OpenCVEastTextDetector(BaseTextDetector):
                     confidence=float(np.clip(confidences[int(idx)], 0.0, 1.0)),
                 )
             )
-        return sorted(boxes, key=lambda box: (box.y_min, box.x_min))
+        return sort_boxes_reading_order(boxes)
 
     def _decode_predictions(
         self,

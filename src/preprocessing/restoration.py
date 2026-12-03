@@ -82,12 +82,25 @@ class WienerDeblurPreprocessor(LuminancePreprocessor):
 
 
 class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
+    _NEIGHBOR_OFFSETS: tuple[tuple[int, int], ...] = (
+        (-1, -1),
+        (-1, 0),
+        (-1, 1),
+        (0, -1),
+        (0, 1),
+        (1, -1),
+        (1, 0),
+        (1, 1),
+    )
+
     def __init__(
         self,
-        blur_laplacian_threshold: float = 180.0,
-        deblur_sigma: float = 1.2,
-        deblur_weight_k: float = 1.4,
+        blur_laplacian_threshold: float = 160.0,
+        deblur_sigma: float = 1.0,
+        deblur_weight_k: float = 0.85,
         denoise_kernel_size: int = 3,
+        impulse_diff_threshold: float = 40.0,
+        impulse_ratio_threshold: float = 0.003,
     ) -> None:
         if blur_laplacian_threshold <= 0.0:
             raise ValueError("blur_laplacian_threshold must be > 0")
@@ -95,10 +108,14 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
             raise ValueError("deblur_sigma and deblur_weight_k must be > 0")
         if denoise_kernel_size < 3 or denoise_kernel_size % 2 == 0:
             raise ValueError("denoise_kernel_size must be an odd integer >= 3")
+        if impulse_diff_threshold <= 0.0 or not 0.0 <= impulse_ratio_threshold <= 1.0:
+            raise ValueError("invalid impulse noise threshold parameters")
         self._blur_threshold = blur_laplacian_threshold
         self._deblur_sigma = deblur_sigma
         self._deblur_weight_k = deblur_weight_k
         self._denoise_kernel_size = denoise_kernel_size
+        self._impulse_diff_threshold = impulse_diff_threshold
+        self._impulse_ratio_threshold = impulse_ratio_threshold
 
     @property
     def name(self) -> str:
@@ -106,6 +123,9 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
 
     def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
         float_channel = to_float32(channel)
+        if self._has_isolated_impulse_noise(float_channel):
+            return cv2.medianBlur(channel, self._denoise_kernel_size)
+
         laplacian_var = float(cv2.Laplacian(float_channel, cv2.CV_32F).var())
         if laplacian_var < self._blur_threshold:
             blurred = cv2.GaussianBlur(
@@ -119,4 +139,24 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
                 float_channel - blurred
             )
             return ensure_uint8(sharpened)
-        return cv2.medianBlur(channel, self._denoise_kernel_size)
+        return channel.copy()
+
+    def _has_isolated_impulse_noise(self, float_channel: np.ndarray) -> bool:
+        height, width = float_channel.shape[:2]
+        if height < 3 or width < 3:
+            return False
+        padded = np.pad(float_channel, 1, mode="edge")
+        min_neighbor = np.full(
+            (height, width), np.finfo(np.float32).max, dtype=np.float32
+        )
+        max_neighbor = np.full(
+            (height, width), np.finfo(np.float32).min, dtype=np.float32
+        )
+        for dy, dx in self._NEIGHBOR_OFFSETS:
+            neighbor = padded[1 + dy : 1 + dy + height, 1 + dx : 1 + dx + width]
+            np.minimum(min_neighbor, neighbor, out=min_neighbor)
+            np.maximum(max_neighbor, neighbor, out=max_neighbor)
+        is_salt = float_channel > (max_neighbor + self._impulse_diff_threshold)
+        is_pepper = float_channel < (min_neighbor - self._impulse_diff_threshold)
+        impulse_ratio = float(np.mean(is_salt | is_pepper))
+        return impulse_ratio >= self._impulse_ratio_threshold

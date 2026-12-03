@@ -381,6 +381,57 @@ class RecognizerAndClassifierTests(unittest.TestCase):
         self.assertLess(recorded_shapes[-1][0], 80)
         self.assertLess(recorded_shapes[-1][1], 80)
 
+    def test_tesseract_selects_highest_confidence_and_enhanced_otsu_polarity(
+        self,
+    ) -> None:
+        recorded_configs: list[str] = []
+
+        def _mock_image_to_data(
+            image: np.ndarray, **kwargs: object
+        ) -> dict[str, list[str]]:
+            config = str(kwargs.get("config", ""))
+            recorded_configs.append(config)
+            if "load_system_dawg=0" in config:
+                return {"text": ["The", "Ngan", "Hang"], "conf": ["95", "93", "94"]}
+            if "--psm 7" in config:
+                return {"text": ["ea"], "conf": ["42"]}
+            if "--psm 6" in config:
+                return {"text": ["The", "Nean"], "conf": ["68", "66"]}
+            return {"text": [""], "conf": ["-1"]}
+
+        fake_backend = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            image_to_data=_mock_image_to_data,
+        )
+        recognizer = TesseractTextRecognizer(
+            language="eng",
+            ocr_backend=fake_backend,
+        )
+        dark_underlined = np.full((34, 240), 70, dtype=np.uint8)
+        cv2.putText(
+            dark_underlined,
+            "The Ngan Hang",
+            (10, 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            235,
+            2,
+        )
+        cv2.line(dark_underlined, (4, 32), (236, 32), 235, 2)
+
+        text, confidence = recognizer.recognize(dark_underlined)
+        self.assertEqual(text, "The Ngan Hang")
+        self.assertAlmostEqual(confidence, 0.94, places=4)
+        self.assertTrue(any("load_system_dawg=0" in cfg for cfg in recorded_configs))
+
+        enhanced = recognizer._build_enhanced_roi(dark_underlined)
+        self.assertGreater(float(np.median(enhanced[0, :])), 200.0)
+        self.assertGreater(float(np.mean(enhanced[-2:, :])), 200.0)
+        self.assertEqual(
+            recognizer._select_psm_candidates(height=28, width=240),
+            (7, 6),
+        )
+
     def test_hu_moments_classifier_separates_distinct_shapes(self) -> None:
         circle_a = np.zeros((48, 48), dtype=np.uint8)
         cv2.circle(circle_a, (24, 24), 14, 255, -1)

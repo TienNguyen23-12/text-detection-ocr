@@ -10,6 +10,7 @@ from src.core.image_utils import (
     ensure_bgr,
     ensure_uint8,
     hsi_to_bgr,
+    sort_boxes_reading_order,
     to_float32,
     to_grayscale,
 )
@@ -177,6 +178,20 @@ class ImageUtilsTests(unittest.TestCase):
         self.assertEqual(rendered.shape, image.shape)
         self.assertEqual(int(image.sum()), 0)
         self.assertGreater(int(rendered.sum()), 0)
+
+    def test_sort_boxes_reading_order_handles_row_jitter_left_to_right(self) -> None:
+        boxes = [
+            BoundingBox(x_min=260, y_min=28, x_max=340, y_max=58, confidence=0.9),
+            BoundingBox(x_min=40, y_min=95, x_max=140, y_max=125, confidence=0.8),
+            BoundingBox(x_min=40, y_min=33, x_max=110, y_max=63, confidence=0.95),
+            BoundingBox(x_min=220, y_min=90, x_max=310, y_max=122, confidence=0.85),
+            BoundingBox(x_min=135, y_min=30, x_max=215, y_max=60, confidence=0.92),
+        ]
+        ordered = sort_boxes_reading_order(boxes)
+        self.assertEqual(
+            [(box.x_min, box.y_min) for box in ordered],
+            [(40, 33), (135, 30), (260, 28), (40, 95), (220, 90)],
+        )
 
 
 class CoreContractsAndPipelineTests(unittest.TestCase):

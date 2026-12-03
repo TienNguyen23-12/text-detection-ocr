@@ -3,7 +3,12 @@ from typing import ClassVar
 import cv2
 import numpy as np
 
-from src.core.image_utils import ensure_uint8, to_float32, to_grayscale
+from src.core.image_utils import (
+    ensure_uint8,
+    sort_boxes_reading_order,
+    to_float32,
+    to_grayscale,
+)
 from src.core.interfaces import BaseTextDetector
 from src.core.models import BoundingBox
 
@@ -82,7 +87,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             return []
 
         filtered = self._apply_nms(candidates)
-        return sorted(filtered, key=lambda box: (box.y_min, box.x_min))
+        return sort_boxes_reading_order(filtered)
 
     def _extract_edge_mask(self, gray: np.ndarray) -> np.ndarray:
         if self._edge_method == "canny":

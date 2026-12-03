@@ -180,3 +180,55 @@ def draw_ocr_overlay(
         )
 
     return canvas
+
+
+def sort_boxes_reading_order(
+    boxes: list[BoundingBox],
+    overlap_threshold: float = 0.35,
+) -> list[BoundingBox]:
+    if len(boxes) <= 1:
+        return list(boxes)
+
+    sorted_by_center = sorted(
+        boxes,
+        key=lambda box: ((box.y_min + box.y_max) * 0.5, box.x_min),
+    )
+    rows: list[list[BoundingBox]] = []
+    row_y_sums: list[float] = []
+    row_h_sums: list[float] = []
+
+    for box in sorted_by_center:
+        cand_center = (box.y_min + box.y_max) * 0.5
+        cand_h = float(box.height)
+        if not rows:
+            rows.append([box])
+            row_y_sums.append(cand_center)
+            row_h_sums.append(cand_h)
+            continue
+
+        row_count = len(rows[-1])
+        row_center = row_y_sums[-1] / row_count
+        row_h = row_h_sums[-1] / row_count
+        band_y_min = row_center - (row_h * 0.5)
+        band_y_max = row_center + (row_h * 0.5)
+        overlap_y = max(
+            0.0,
+            min(band_y_max, float(box.y_max)) - max(band_y_min, float(box.y_min)),
+        )
+        min_h = max(1.0, min(row_h, cand_h))
+        same_row = (overlap_y >= overlap_threshold * min_h) or (
+            abs(cand_center - row_center) <= 0.45 * max(row_h, cand_h)
+        )
+        if same_row:
+            rows[-1].append(box)
+            row_y_sums[-1] += cand_center
+            row_h_sums[-1] += cand_h
+        else:
+            rows.append([box])
+            row_y_sums.append(cand_center)
+            row_h_sums.append(cand_h)
+
+    ordered: list[BoundingBox] = []
+    for row_boxes in rows:
+        ordered.extend(sorted(row_boxes, key=lambda box: (box.x_min, box.y_min)))
+    return ordered

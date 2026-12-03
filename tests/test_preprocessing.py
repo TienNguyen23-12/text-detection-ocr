@@ -214,6 +214,15 @@ class RestorationTests(unittest.TestCase):
         denoised = restorer.process(noisy)
         self.assertLess(int(denoised.max() - denoised.min()), 255)
 
+        crisp = np.full((64, 160), 235, dtype=np.uint8)
+        cv2.putText(
+            crisp, "079206016519", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.7, 20, 1
+        )
+        preserved = AdaptiveBlurSharpnessPreprocessor(
+            blur_laplacian_threshold=100.0
+        ).process(crisp)
+        np.testing.assert_array_equal(preserved, crisp)
+
 
 class BinarizationAndMorphologyTests(unittest.TestCase):
     def test_otsu_and_adaptive_produce_binary_uint8_masks(self) -> None:
