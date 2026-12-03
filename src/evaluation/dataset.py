@@ -85,11 +85,18 @@ class DatasetCleaner:
         self,
         samples: list[DatasetSample],
         config: DataCleanConfig | None = None,
+        progress_label: str | None = None,
     ) -> list[DatasetSample]:
         if not samples:
             return []
         active_cfg = config if config is not None else DataCleanConfig()
         shards = self._divide_shards(samples, active_cfg.shard_size)
+        if progress_label is not None:
+            print(
+                f"[{progress_label}] Divided {len(samples)} samples into "
+                f"{len(shards)} shards (shard_size={active_cfg.shard_size})",
+                flush=True,
+            )
         if len(shards) > 1 and active_cfg.io_workers > 1:
             with ThreadPoolExecutor(max_workers=active_cfg.io_workers) as executor:
                 cleaned_shards = list(
@@ -100,9 +107,17 @@ class DatasetCleaner:
                 )
         else:
             cleaned_shards = [self._clean_shard(shard, active_cfg) for shard in shards]
-        return self._merge_shard_tree(
+        merged = self._merge_shard_tree(
             cleaned_shards, deduplicate=active_cfg.deduplicate
         )
+        if progress_label is not None:
+            dropped = len(samples) - len(merged)
+            print(
+                f"[{progress_label}] Merged {len(shards)} shards -> "
+                f"{len(merged)} clean samples (dropped={dropped})",
+                flush=True,
+            )
+        return merged
 
     def _divide_shards(
         self,
@@ -431,6 +446,7 @@ class ICDAR2015DatasetLoader:
         max_samples_by_source: dict[str, int] | None = None,
         format_by_source: dict[str, str] | None = None,
         seed: int = 42,
+        progress_label: str | None = None,
     ) -> list[DatasetSample]:
         combined: list[DatasetSample] = []
         for idx, (source_name, root_dir) in enumerate(sources):
@@ -444,16 +460,21 @@ class ICDAR2015DatasetLoader:
                 if format_by_source is not None
                 else None
             )
-            combined.extend(
-                self.load_from_root(
-                    root_dir=root_dir,
-                    split=split,
-                    source=source_name,
-                    dataset_format=dataset_format,
-                    max_samples=max_samples,
-                    seed=seed + idx,
-                )
+            loaded = self.load_from_root(
+                root_dir=root_dir,
+                split=split,
+                source=source_name,
+                dataset_format=dataset_format,
+                max_samples=max_samples,
+                seed=seed + idx,
             )
+            combined.extend(loaded)
+            if progress_label is not None:
+                print(
+                    f"[{progress_label}] Loaded {source_name}: "
+                    f"{len(loaded)} samples (total={len(combined)})",
+                    flush=True,
+                )
         return combined
 
     def load(
@@ -983,8 +1004,11 @@ class ICDAR2015DatasetLoader:
         self,
         samples: list[DatasetSample],
         config: DataCleanConfig | None = None,
+        progress_label: str | None = None,
     ) -> list[DatasetSample]:
-        return DatasetCleaner().clean_divide_and_conquer(samples, config=config)
+        return DatasetCleaner().clean_divide_and_conquer(
+            samples, config=config, progress_label=progress_label
+        )
 
     def split_two_stage(
         self,
@@ -1098,9 +1122,10 @@ class ICDAR2015DatasetLoader:
                 max_samples_by_source=max_samples_by_source or None,
                 format_by_source=format_by_source or None,
                 seed=seed,
+                progress_label="dataset",
             )
             cleaned = (
-                self.clean_samples(raw_loaded, config=clean_cfg)
+                self.clean_samples(raw_loaded, config=clean_cfg, progress_label="clean")
                 if clean_enabled
                 else raw_loaded
             )
@@ -1139,6 +1164,11 @@ class ICDAR2015DatasetLoader:
             train_samples = [item for item in assigned if item.split == "train"]
             val_samples = [item for item in assigned if item.split == "val"]
             test_samples = [item for item in assigned if item.split == "test"]
+            print(
+                f"[split] Ready: train={len(train_samples)}, "
+                f"val={len(val_samples)}, test={len(test_samples)}",
+                flush=True,
+            )
 
         if train_only_sources:
             extra_raw = self.load_multiple(
@@ -1147,9 +1177,12 @@ class ICDAR2015DatasetLoader:
                 max_samples_by_source=max_samples_by_source or None,
                 format_by_source=format_by_source or None,
                 seed=seed + 1000,
+                progress_label="dataset-train-only",
             )
             extra_cleaned = (
-                self.clean_samples(extra_raw, config=clean_cfg)
+                self.clean_samples(
+                    extra_raw, config=clean_cfg, progress_label="clean-train-only"
+                )
                 if clean_enabled
                 else extra_raw
             )
