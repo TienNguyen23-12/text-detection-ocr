@@ -369,9 +369,8 @@ class MainWindow(_WindowBase):
         )
 
         self.language_combo = QComboBox()
-        self.language_combo.addItem("Tự động (vie+eng / eng)", "auto")
         self.language_combo.addItem("Tiếng Anh (eng)", "eng")
-        self.language_combo.addItem("Việt + Anh (vie+eng)", "vie+eng")
+        self.language_combo.setEnabled(False)
         self.language_combo.currentIndexChanged.connect(
             self._on_pipeline_config_changed
         )

@@ -50,7 +50,7 @@ def build_default_benchmark_pipelines(
     cnn_weights_path: Path | None = None,
     east_model_path: Path | None = None,
     tesseract_cmd: str | None = None,
-    language: str = "auto",
+    language: str = "eng",
 ) -> dict[str, TextDetectionOCRPipeline]:
     resolved_language = resolve_ocr_language(
         preferred=language,
@@ -78,8 +78,8 @@ def build_default_benchmark_pipelines(
             preprocessors=dip_preprocessors,
             detector=ClassicalMorphologyTextDetector(),
             recognizer=recognizer,
-            roi_padding_x=4,
-            roi_padding_y=2,
+            roi_padding_x=6,
+            roi_padding_y=4,
         ),
     }
 
@@ -114,8 +114,8 @@ def build_default_benchmark_pipelines(
             ),
             recognizer=recognizer,
             roi_preprocessors=roi_enhancers,
-            roi_padding_x=4,
-            roi_padding_y=2,
+            roi_padding_x=6,
+            roi_padding_y=4,
         )
 
     if east_model_path is not None and Path(east_model_path).is_file():
@@ -127,8 +127,8 @@ def build_default_benchmark_pipelines(
             detector=OpenCVEastTextDetector(model_path=east_model_path),
             recognizer=recognizer,
             roi_preprocessors=roi_enhancers,
-            roi_padding_x=4,
-            roi_padding_y=2,
+            roi_padding_x=6,
+            roi_padding_y=4,
         )
 
     return pipelines
@@ -428,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
     from src.app.worker import resolve_tesseract_cmd
 
     iou_threshold = float(config.get("evaluation", {}).get("iou_threshold", 0.5))
-    language = str(config.get("recognition", {}).get("language", "auto"))
+    language = str(config.get("recognition", {}).get("language", "eng"))
     tesseract_cmd = args.tesseract_cmd or resolve_tesseract_cmd()
     pipelines = build_default_benchmark_pipelines(
         cnn_weights_path=args.cnn_weights,

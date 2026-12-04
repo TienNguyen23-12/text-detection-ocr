@@ -235,7 +235,7 @@ class PipelineFactory:
     def build_recognizer(
         self,
         recognizer_kind: str = "tesseract",
-        language: str = "auto",
+        language: str = "eng",
         ocr_backend: Any | None = None,
         disable_dawg: bool = True,
     ) -> BaseTextRecognizer:
@@ -318,7 +318,7 @@ class PipelineFactory:
         recognizer_kind: str = "tesseract",
         cnn_weights_path: Path | None = None,
         east_model_path: Path | None = None,
-        language: str = "auto",
+        language: str = "eng",
         ocr_backend: Any | None = None,
         east_net: Any | None = None,
         disable_dawg: bool = True,
@@ -355,9 +355,9 @@ class PipelineFactory:
             detector=detector,
             recognizer=recognizer,
             roi_preprocessors=roi_preprocessors,
-            roi_padding_px=2,
-            roi_padding_x=4,
-            roi_padding_y=2,
+            roi_padding_px=4,
+            roi_padding_x=6,
+            roi_padding_y=4,
             overlay_label_mode=overlay_label_mode,
         )
 
