@@ -31,10 +31,15 @@ from src.pipeline.feedback_sync import (
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
     AdaptiveBlurSharpnessPreprocessor,
+    ChromaticWatermarkSuppressionPreprocessor,
     ClaheContrastPreprocessor,
     DeskewPreprocessor,
 )
-from src.recognition import CharacterCNNRecognizer, TesseractTextRecognizer
+from src.recognition import (
+    CharacterCNNRecognizer,
+    TesseractTextRecognizer,
+    resolve_ocr_language,
+)
 
 try:
     from PyQt6.QtCore import QThread, pyqtSignal
@@ -204,16 +209,25 @@ class PipelineFactory:
                 return candidate
         return None
 
-    def build_dip_preprocessors(self) -> list[BasePreprocessor]:
-        return [
-            DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
-            AdaptiveBlurSharpnessPreprocessor(
-                blur_laplacian_threshold=160.0,
-                deblur_sigma=1.0,
-                deblur_weight_k=0.85,
-            ),
-            ClaheContrastPreprocessor(clip_limit=1.5, tile_grid_size=(8, 8)),
-        ]
+    def build_dip_preprocessors(
+        self,
+        suppress_watermark: bool = False,
+    ) -> list[BasePreprocessor]:
+        steps: list[BasePreprocessor] = []
+        if suppress_watermark:
+            steps.append(ChromaticWatermarkSuppressionPreprocessor())
+        steps.extend(
+            [
+                DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
+                AdaptiveBlurSharpnessPreprocessor(
+                    blur_laplacian_threshold=160.0,
+                    deblur_sigma=1.0,
+                    deblur_weight_k=0.85,
+                ),
+                ClaheContrastPreprocessor(clip_limit=1.5, tile_grid_size=(8, 8)),
+            ]
+        )
+        return steps
 
     def build_roi_preprocessors(self) -> list[BasePreprocessor]:
         return []
@@ -221,18 +235,26 @@ class PipelineFactory:
     def build_recognizer(
         self,
         recognizer_kind: str = "tesseract",
-        language: str = "eng",
+        language: str = "auto",
         ocr_backend: Any | None = None,
+        disable_dawg: bool = True,
     ) -> BaseTextRecognizer:
         if recognizer_kind == "character_cnn":
             return CharacterCNNRecognizer()
         if recognizer_kind != "tesseract":
             raise ValueError(f"Unsupported recognizer_kind: {recognizer_kind}")
 
-        primary = TesseractTextRecognizer(
-            language=language,
-            tesseract_cmd=resolve_tesseract_cmd(),
+        tesseract_cmd = resolve_tesseract_cmd()
+        resolved_language = resolve_ocr_language(
+            preferred=language,
+            tesseract_cmd=tesseract_cmd,
             ocr_backend=ocr_backend,
+        )
+        primary = TesseractTextRecognizer(
+            language=resolved_language,
+            tesseract_cmd=tesseract_cmd,
+            ocr_backend=ocr_backend,
+            disable_dawg=disable_dawg,
         )
         return SafeRecognizerWrapper(primary=primary, fallback=None)
 
@@ -258,13 +280,14 @@ class PipelineFactory:
                 else self.find_default_cnn_weights()
             )
             proposal_detector = ClassicalMorphologyTextDetector(
-                edge_method="sobel_stretched",
+                edge_method="blackhat_sobel",
                 morph_kernel_size=(15, 1),
                 open_kernel_size=(2, 2),
-                min_width=16,
+                min_width=5,
                 min_height=8,
-                min_area=100,
+                min_area=45,
                 max_area_ratio=0.35,
+                min_aspect_ratio=0.18,
                 max_aspect_ratio=40.0,
                 suppress_border_lines=True,
             )
@@ -295,9 +318,12 @@ class PipelineFactory:
         recognizer_kind: str = "tesseract",
         cnn_weights_path: Path | None = None,
         east_model_path: Path | None = None,
-        language: str = "eng",
+        language: str = "auto",
         ocr_backend: Any | None = None,
         east_net: Any | None = None,
+        disable_dawg: bool = True,
+        overlay_label_mode: str = "full",
+        suppress_watermark: bool = False,
     ) -> TextDetectionOCRPipeline:
         preset = next(
             (spec for spec in self.PRESETS if spec.key == preset_key),
@@ -306,7 +332,11 @@ class PipelineFactory:
         if preset is None:
             raise ValueError(f"Unsupported preset_key: {preset_key}")
 
-        preprocessors = self.build_dip_preprocessors() if preset.uses_dip else []
+        preprocessors = (
+            self.build_dip_preprocessors(suppress_watermark=suppress_watermark)
+            if preset.uses_dip
+            else []
+        )
         roi_preprocessors = self.build_roi_preprocessors() if preset.uses_dip else []
         detector = self.build_detector(
             detector_kind=preset.detector_kind,
@@ -318,6 +348,7 @@ class PipelineFactory:
             recognizer_kind=recognizer_kind,
             language=language,
             ocr_backend=ocr_backend,
+            disable_dawg=disable_dawg,
         )
         return TextDetectionOCRPipeline(
             preprocessors=preprocessors,
@@ -325,6 +356,9 @@ class PipelineFactory:
             recognizer=recognizer,
             roi_preprocessors=roi_preprocessors,
             roi_padding_px=2,
+            roi_padding_x=4,
+            roi_padding_y=2,
+            overlay_label_mode=overlay_label_mode,
         )
 
 

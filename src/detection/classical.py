@@ -15,7 +15,7 @@ from src.core.models import BoundingBox
 
 class ClassicalMorphologyTextDetector(BaseTextDetector):
     _EDGE_METHODS: ClassVar[frozenset[str]] = frozenset(
-        {"sobel", "canny", "tophat_sobel", "sobel_stretched"}
+        {"sobel", "canny", "tophat_sobel", "sobel_stretched", "blackhat_sobel"}
     )
 
     def __init__(
@@ -96,6 +96,18 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
 
         if self._edge_method == "sobel_stretched":
             return self._extract_sobel_stretched_mask(gray)
+
+        if self._edge_method == "blackhat_sobel":
+            sobel_mask = self._extract_sobel_stretched_mask(gray)
+            hat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 17))
+            black_tophat = cv2.morphologyEx(
+                gray,
+                cv2.MORPH_BLACKHAT,
+                hat_kernel,
+                borderType=cv2.BORDER_REPLICATE,
+            )
+            black_mask = self._threshold_hat_response(black_tophat, min_threshold=24.0)
+            return ensure_uint8(cv2.bitwise_or(sobel_mask, black_mask))
 
         sobel_mask = self._extract_sobel_mask(gray)
         if self._edge_method == "sobel":

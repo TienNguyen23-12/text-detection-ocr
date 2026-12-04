@@ -94,6 +94,8 @@ class TrainingConfig:
     epochs: int = 30
     batch_size: int = 32
     learning_rate: float = 0.001
+    weight_decay: float = 1e-4
+    early_stopping_patience: int = 0
     patch_size: tuple[int, int] = (32, 64)
     roi_padding_px: int = 2
     negatives_per_image: int = 5
@@ -114,6 +116,10 @@ class TrainingConfig:
             raise ValueError("batch_size must be > 0")
         if self.learning_rate <= 0.0:
             raise ValueError("learning_rate must be > 0")
+        if self.weight_decay < 0.0:
+            raise ValueError("weight_decay must be >= 0")
+        if self.early_stopping_patience < 0:
+            raise ValueError("early_stopping_patience must be >= 0")
         if self.negatives_per_image < 0:
             raise ValueError("negatives_per_image must be >= 0")
         if self.hard_negatives_per_image < 0:
@@ -141,6 +147,8 @@ class TrainingConfig:
             epochs=int(training_cfg.get("epochs", 30)),
             batch_size=int(training_cfg.get("batch_size", 32)),
             learning_rate=float(training_cfg.get("learning_rate", 0.001)),
+            weight_decay=float(training_cfg.get("weight_decay", 1e-4)),
+            early_stopping_patience=int(training_cfg.get("early_stopping_patience", 0)),
             patch_size=patch_size,
             roi_padding_px=int(training_cfg.get("roi_padding_px", 2)),
             negatives_per_image=int(training_cfg.get("negatives_per_image", 5)),
@@ -861,7 +869,9 @@ class TextRegionCNNTrainer:
 
         criterion = nn.CrossEntropyLoss()
         optimizer = torch.optim.Adam(
-            base_model.parameters(), lr=self._config.learning_rate
+            base_model.parameters(),
+            lr=self._config.learning_rate,
+            weight_decay=self._config.weight_decay,
         )
 
         out_dir = Path(output_dir)
@@ -878,6 +888,8 @@ class TextRegionCNNTrainer:
 
         history: list[EpochMetrics] = []
         best_val_acc = -1.0
+        best_val_loss = float("inf")
+        epochs_without_improvement = 0
         best_epoch = 0
 
         for epoch in range(1, self._config.epochs + 1):
@@ -914,10 +926,23 @@ class TextRegionCNNTrainer:
                         "model_state_dict": base_model.state_dict(),
                         "epoch": epoch,
                         "val_accuracy": val_acc,
+                        "val_loss": val_loss,
                         "patch_size": list(self._config.patch_size),
                     },
                     weights_path,
                 )
+
+            if val_loss < best_val_loss - 1e-6:
+                best_val_loss = val_loss
+                epochs_without_improvement = 0
+            else:
+                epochs_without_improvement += 1
+                if (
+                    self._config.early_stopping_patience > 0
+                    and epochs_without_improvement
+                    >= self._config.early_stopping_patience
+                ):
+                    break
 
         history_csv_path = save_history_csv(history, out_dir / "history.csv")
         plot_path = plot_training_history(history, out_dir / "training_curves.png")
