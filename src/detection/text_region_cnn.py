@@ -32,6 +32,7 @@ class TextRegionCNN(_ModuleBase):
         input_size: tuple[int, int] = (32, 64),
         in_channels: int = 1,
         num_classes: int = 2,
+        dropout: float = 0.3,
     ) -> None:
         _require_torch()
         super().__init__()
@@ -42,6 +43,8 @@ class TextRegionCNN(_ModuleBase):
             )
         if in_channels <= 0 or num_classes < 2:
             raise ValueError("in_channels must be > 0 and num_classes >= 2")
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError("dropout must be in [0.0, 1.0)")
 
         self.input_size = input_size
         self.features = nn.Sequential(
@@ -62,9 +65,12 @@ class TextRegionCNN(_ModuleBase):
             nn.ReLU(inplace=True),
             nn.Linear(128, num_classes),
         )
+        self.dropout = nn.Dropout(p=dropout)
 
     def forward(self, inputs: Any) -> Any:
-        return self.classifier(self.features(inputs))
+        features = self.features(inputs)
+        hidden = self.classifier[2](self.classifier[1](self.classifier[0](features)))
+        return self.classifier[3](self.dropout(hidden))
 
 
 class HybridCNNTextDetector(BaseTextDetector):

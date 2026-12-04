@@ -20,6 +20,7 @@ from src.pipeline.feedback_sync import (
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.pipeline.train_text_cnn import (
     EpochMetrics,
+    PatchEvaluationMetrics,
     PatchSample,
     TextPatchDatasetBuilder,
     TextRegionCNNTrainer,
@@ -38,6 +39,7 @@ __all__ = [
     "KaggleSyncClient",
     "KaggleSyncConfig",
     "KernelStatusResult",
+    "PatchEvaluationMetrics",
     "PatchSample",
     "SubprocessCommandRunner",
     "SyncActionResult",
