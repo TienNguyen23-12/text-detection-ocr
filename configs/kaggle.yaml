@@ -72,6 +72,8 @@ training:
   epochs: 25
   batch_size: 128
   learning_rate: 0.001
+  weight_decay: 0.0001
+  early_stopping_patience: 5
   optimizer: adam
   patch_size: [32, 64]
   negatives_per_image: 4

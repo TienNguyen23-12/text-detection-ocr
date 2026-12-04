@@ -514,3 +514,20 @@ class TextRegionCNNTrainerTests(unittest.TestCase):
             sample_image = cv2.imread(str(val_samples[0].image_path))
             boxes = detector.detect(sample_image)
             self.assertIsInstance(boxes, list)
+
+    def test_training_config_validates_weight_decay_and_early_stopping(self) -> None:
+        parsed = TrainingConfig.from_config_dict(
+            {
+                "training": {
+                    "epochs": 10,
+                    "weight_decay": 0.0005,
+                    "early_stopping_patience": 3,
+                }
+            }
+        )
+        self.assertAlmostEqual(parsed.weight_decay, 0.0005)
+        self.assertEqual(parsed.early_stopping_patience, 3)
+        with self.assertRaises(ValueError):
+            TrainingConfig(weight_decay=-0.1)
+        with self.assertRaises(ValueError):
+            TrainingConfig(early_stopping_patience=-1)

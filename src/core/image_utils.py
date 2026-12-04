@@ -131,14 +131,17 @@ def crop_bounding_box(
     image: np.ndarray,
     box: BoundingBox,
     padding: int = 0,
+    padding_x: int | None = None,
+    padding_y: int | None = None,
 ) -> np.ndarray | None:
     validate_image(image)
     height, width = image.shape[:2]
-    safe_pad = max(0, padding)
-    x1 = max(0, box.x_min - safe_pad)
-    y1 = max(0, box.y_min - safe_pad)
-    x2 = min(width, box.x_max + safe_pad)
-    y2 = min(height, box.y_max + safe_pad)
+    safe_pad_x = max(0, padding if padding_x is None else padding_x)
+    safe_pad_y = max(0, padding if padding_y is None else padding_y)
+    x1 = max(0, box.x_min - safe_pad_x)
+    y1 = max(0, box.y_min - safe_pad_y)
+    x2 = min(width, box.x_max + safe_pad_x)
+    y2 = min(height, box.y_max + safe_pad_y)
     if x2 <= x1 or y2 <= y1:
         return None
     return image[y1:y2, x1:x2].copy()
@@ -147,34 +150,62 @@ def crop_bounding_box(
 def draw_ocr_overlay(
     image: np.ndarray,
     detections: list[RecognizedText],
+    label_mode: str = "full",
 ) -> np.ndarray:
+    if label_mode not in ("full", "index", "none"):
+        raise ValueError(f"Unsupported label_mode: {label_mode}")
     canvas = ensure_bgr(image)
+    canvas_height, canvas_width = canvas.shape[:2]
 
-    for item in detections:
+    for index, item in enumerate(detections, start=1):
         box = item.box
         if box.polygon:
             points = np.array(box.polygon, dtype=np.int32).reshape((-1, 1, 2))
             cv2.polylines(
-                canvas, [points], isClosed=True, color=(0, 255, 0), thickness=2
+                canvas, [points], isClosed=True, color=(0, 220, 0), thickness=2
             )
         else:
             cv2.rectangle(
-                canvas, (box.x_min, box.y_min), (box.x_max, box.y_max), (0, 255, 0), 2
+                canvas, (box.x_min, box.y_min), (box.x_max, box.y_max), (0, 220, 0), 2
             )
 
-        label = (
-            f"{item.text} ({item.confidence:.2f})"
-            if item.text
-            else f"{item.confidence:.2f}"
+        if label_mode == "none":
+            continue
+
+        if label_mode == "index":
+            label = f"#{index}"
+            font_scale = 0.42
+        else:
+            label = (
+                f"{item.text} ({item.confidence:.2f})"
+                if item.text
+                else f"{item.confidence:.2f}"
+            )
+            font_scale = 0.45
+
+        (text_w, text_h), baseline = cv2.getTextSize(
+            label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1
         )
-        text_y = max(14, box.y_min - 6)
+        pad = 2
+        pill_w = text_w + (2 * pad)
+        pill_h = text_h + baseline + (2 * pad)
+        pill_x1 = min(max(0, box.x_min), max(0, canvas_width - pill_w))
+        pill_y2 = box.y_min - 2
+        pill_y1 = pill_y2 - pill_h
+        if pill_y1 < 0:
+            pill_y1 = min(max(0, box.y_min), max(0, canvas_height - pill_h))
+            pill_y2 = min(canvas_height, pill_y1 + pill_h)
+        pill_x2 = min(canvas_width, pill_x1 + pill_w)
+
+        cv2.rectangle(canvas, (pill_x1, pill_y1), (pill_x2, pill_y2), (20, 75, 20), -1)
+        text_origin = (pill_x1 + pad, max(text_h + pad, pill_y2 - baseline - pad))
         cv2.putText(
             canvas,
             label,
-            (box.x_min, text_y),
+            text_origin,
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (0, 255, 0),
+            font_scale,
+            (255, 255, 255),
             1,
             cv2.LINE_AA,
         )

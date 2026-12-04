@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from src.core.image_utils import draw_ocr_overlay
+from src.core.interfaces import BasePreprocessor
 from src.core.models import EvaluationMetrics, RecognizedText
 from src.detection import ClassicalMorphologyTextDetector, OpenCVEastTextDetector
 from src.evaluation.dataset import DatasetSample, ICDAR2015DatasetLoader
@@ -18,9 +19,8 @@ from src.preprocessing import (
     DeskewPreprocessor,
     GaussianDenoisePreprocessor,
     HomomorphicIlluminationPreprocessor,
-    UnsharpMaskPreprocessor,
 )
-from src.recognition import TesseractTextRecognizer
+from src.recognition import TesseractTextRecognizer, resolve_ocr_language
 
 
 @dataclass(frozen=True)
@@ -50,19 +50,23 @@ def build_default_benchmark_pipelines(
     cnn_weights_path: Path | None = None,
     east_model_path: Path | None = None,
     tesseract_cmd: str | None = None,
-    language: str = "eng",
+    language: str = "auto",
 ) -> dict[str, TextDetectionOCRPipeline]:
-    recognizer = TesseractTextRecognizer(language=language, tesseract_cmd=tesseract_cmd)
+    resolved_language = resolve_ocr_language(
+        preferred=language,
+        tesseract_cmd=tesseract_cmd,
+    )
+    recognizer = TesseractTextRecognizer(
+        language=resolved_language,
+        tesseract_cmd=tesseract_cmd,
+        disable_dawg=True,
+    )
     dip_preprocessors = [
         GaussianDenoisePreprocessor(sigma=1.0),
         ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
         DeskewPreprocessor(),
     ]
-    roi_enhancers = [
-        ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(4, 4)),
-        UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.0),
-        DeskewPreprocessor(),
-    ]
+    roi_enhancers: list[BasePreprocessor] = []
 
     pipelines: dict[str, TextDetectionOCRPipeline] = {
         "1_classical_baseline": TextDetectionOCRPipeline(
@@ -74,12 +78,26 @@ def build_default_benchmark_pipelines(
             preprocessors=dip_preprocessors,
             detector=ClassicalMorphologyTextDetector(),
             recognizer=recognizer,
+            roi_padding_x=4,
+            roi_padding_y=2,
         ),
     }
 
     if cnn_weights_path is not None and Path(cnn_weights_path).is_file():
         from src.detection import HybridCNNTextDetector
 
+        proposal_detector = ClassicalMorphologyTextDetector(
+            edge_method="blackhat_sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            min_width=5,
+            min_height=8,
+            min_area=45,
+            max_area_ratio=0.35,
+            min_aspect_ratio=0.18,
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
         pipelines["3_dip_hybrid_cnn"] = TextDetectionOCRPipeline(
             preprocessors=[
                 GaussianDenoisePreprocessor(sigma=1.0),
@@ -90,11 +108,14 @@ def build_default_benchmark_pipelines(
                 DeskewPreprocessor(),
             ],
             detector=HybridCNNTextDetector(
+                proposal_detector=proposal_detector,
                 weights_path=cnn_weights_path,
-                confidence_threshold=0.5,
+                confidence_threshold=0.45,
             ),
             recognizer=recognizer,
             roi_preprocessors=roi_enhancers,
+            roi_padding_x=4,
+            roi_padding_y=2,
         )
 
     if east_model_path is not None and Path(east_model_path).is_file():
@@ -106,6 +127,8 @@ def build_default_benchmark_pipelines(
             detector=OpenCVEastTextDetector(model_path=east_model_path),
             recognizer=recognizer,
             roi_preprocessors=roi_enhancers,
+            roi_padding_x=4,
+            roi_padding_y=2,
         )
 
     return pipelines
@@ -365,6 +388,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--override-config", type=Path, default=Path("configs/kaggle.yaml")
     )
+    parser.add_argument("--dataset-dir", type=Path, default=None)
     parser.add_argument(
         "--cnn-weights", type=Path, default=Path("outputs/best_text_cnn.pth")
     )
@@ -382,15 +406,34 @@ def main(argv: list[str] | None = None) -> int:
     config = load_merged_config(args.base_config, override_config_path=override_cfg)
 
     loader = ICDAR2015DatasetLoader()
-    train_samples, val_samples, test_samples = loader.load_splits_from_config(config)
-    test_samples = test_samples or val_samples or train_samples
+    if args.dataset_dir is not None:
+        if not args.dataset_dir.exists():
+            raise FileNotFoundError(f"Dataset directory not found: {args.dataset_dir}")
+        all_samples = loader.load_multiple([(args.dataset_dir.name, args.dataset_dir)])
+        dataset_cfg = config.get("dataset", {})
+        assigned = loader.split_samples(
+            all_samples,
+            train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
+            val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
+            test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
+            seed=int(dataset_cfg.get("seed", 42)),
+        )
+        test_samples = [item for item in assigned if item.split == "test"] or assigned
+    else:
+        train_samples, val_samples, test_samples = loader.load_splits_from_config(
+            config
+        )
+        test_samples = test_samples or val_samples or train_samples
+
+    from src.app.worker import resolve_tesseract_cmd
 
     iou_threshold = float(config.get("evaluation", {}).get("iou_threshold", 0.5))
-    language = str(config.get("recognition", {}).get("language", "eng"))
+    language = str(config.get("recognition", {}).get("language", "auto"))
+    tesseract_cmd = args.tesseract_cmd or resolve_tesseract_cmd()
     pipelines = build_default_benchmark_pipelines(
         cnn_weights_path=args.cnn_weights,
         east_model_path=args.east_model,
-        tesseract_cmd=args.tesseract_cmd,
+        tesseract_cmd=tesseract_cmd,
         language=language,
     )
     runner = BenchmarkRunner(evaluator=OCREvaluator(iou_threshold=iou_threshold))

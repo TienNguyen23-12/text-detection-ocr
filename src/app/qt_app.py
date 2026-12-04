@@ -14,7 +14,12 @@ from src.app.worker import (
     extract_display_artifacts,
     resolve_tesseract_cmd,
 )
-from src.core.image_utils import bgr_to_rgb, ensure_uint8, validate_image
+from src.core.image_utils import (
+    bgr_to_rgb,
+    draw_ocr_overlay,
+    ensure_uint8,
+    validate_image,
+)
 from src.core.models import PipelineResult, PipelineStageArtifact, RecognizedText
 from src.pipeline.feedback_sync import (
     FeedbackRetrainWorkflow,
@@ -23,12 +28,17 @@ from src.pipeline.feedback_sync import (
 )
 
 try:
-    from PyQt6.QtCore import Qt
-    from PyQt6.QtGui import QImage, QPixmap
+    from PyQt6.QtCore import QEvent, QRectF, Qt, pyqtSignal
+    from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap
     from PyQt6.QtWidgets import (
         QApplication,
+        QCheckBox,
         QComboBox,
         QFileDialog,
+        QFrame,
+        QGraphicsPixmapItem,
+        QGraphicsScene,
+        QGraphicsView,
         QHBoxLayout,
         QHeaderView,
         QLabel,
@@ -43,12 +53,22 @@ try:
         QWidget,
     )
 except ModuleNotFoundError:
+    QEvent = None
+    QRectF = None
     Qt = None
+    pyqtSignal = None
+    QColor = None
     QImage = None
+    QPainter = None
     QPixmap = None
     QApplication = None
+    QCheckBox = None
     QComboBox = None
     QFileDialog = None
+    QFrame = None
+    QGraphicsPixmapItem = None
+    QGraphicsScene = None
+    QGraphicsView = None
     QHBoxLayout = None
     QHeaderView = None
     QLabel = None
@@ -63,6 +83,7 @@ except ModuleNotFoundError:
     QWidget = None
 
 _WindowBase = QMainWindow if QMainWindow is not None else object
+_GraphicsViewBase = QGraphicsView if QGraphicsView is not None else object
 
 
 def _require_pyqt6() -> None:
@@ -126,6 +147,157 @@ def ndarray_to_qimage(image: np.ndarray) -> Any:
     ).copy()
 
 
+class ZoomableImageView(_GraphicsViewBase):
+    MIN_ZOOM_FACTOR = 0.5
+    MAX_ZOOM_FACTOR = 12.0
+
+    if pyqtSignal is not None:
+        zoom_changed = pyqtSignal(float)
+
+    def __init__(
+        self,
+        placeholder_text: str = "",
+        parent: Any | None = None,
+    ) -> None:
+        _require_pyqt6()
+        super().__init__(parent)
+        self._scene = QGraphicsScene(self)
+        self._pixmap_item = QGraphicsPixmapItem()
+        self._pixmap_item.setTransformationMode(
+            Qt.TransformationMode.SmoothTransformation
+        )
+        self._scene.addItem(self._pixmap_item)
+        self._placeholder_item = self._scene.addText(placeholder_text)
+        self._placeholder_item.setDefaultTextColor(QColor("#dcdcdc"))
+
+        self._has_pixmap = False
+        self._zoom_factor = 1.0
+        self._is_fitted = True
+        self._last_pixmap_size: tuple[int, int] | None = None
+
+        self.setScene(self._scene)
+        self.setRenderHints(
+            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+        )
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setStyleSheet(
+            "background-color: #1e1e1e; color: #dcdcdc; border: 1px solid #3c3c3c;"
+        )
+        self.grabGesture(Qt.GestureType.PinchGesture)
+        self.viewport().grabGesture(Qt.GestureType.PinchGesture)
+
+    @property
+    def zoom_factor(self) -> float:
+        return self._zoom_factor
+
+    def pixmap(self) -> Any:
+        if not self._has_pixmap:
+            return None
+        return self._pixmap_item.pixmap()
+
+    def set_pixmap(self, pixmap: Any, reset_zoom: bool = False) -> None:
+        self._pixmap_item.setPixmap(pixmap)
+        self._placeholder_item.setVisible(False)
+        self._has_pixmap = True
+        self._scene.setSceneRect(QRectF(pixmap.rect()))
+        new_size = (pixmap.width(), pixmap.height())
+        if reset_zoom or self._last_pixmap_size != new_size or self._is_fitted:
+            self.reset_zoom()
+        self._last_pixmap_size = new_size
+
+    def reset_zoom(self) -> None:
+        if not self._has_pixmap:
+            return
+        self.resetTransform()
+        self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
+        self._zoom_factor = 1.0
+        self._is_fitted = True
+        self.zoom_changed.emit(self._zoom_factor)
+
+    def apply_zoom_factor(self, factor: float) -> None:
+        if not self._has_pixmap or factor <= 0.0:
+            return
+        target = max(
+            self.MIN_ZOOM_FACTOR,
+            min(self.MAX_ZOOM_FACTOR, self._zoom_factor * factor),
+        )
+        applied = target / self._zoom_factor
+        if abs(applied - 1.0) < 1e-4:
+            return
+        self.scale(applied, applied)
+        self._zoom_factor = target
+        self._is_fitted = False
+        self.zoom_changed.emit(self._zoom_factor)
+
+    def _handle_native_gesture(self, event: Any) -> bool:
+        if event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+            factor = 1.0 + float(event.value())
+            if factor > 0.0:
+                self.apply_zoom_factor(factor)
+            event.accept()
+            return True
+        return False
+
+    def _handle_gesture_event(self, event: Any) -> bool:
+        pinch = event.gesture(Qt.GestureType.PinchGesture)
+        if pinch is None:
+            return False
+        scale_factor = float(pinch.scaleFactor())
+        if scale_factor > 0.0 and abs(scale_factor - 1.0) > 1e-4:
+            self.apply_zoom_factor(scale_factor)
+        event.accept()
+        return True
+
+    def viewportEvent(self, event: Any) -> bool:
+        event_type = event.type()
+        if event_type == QEvent.Type.NativeGesture:
+            if self._handle_native_gesture(event):
+                return True
+        elif event_type == QEvent.Type.Gesture:
+            if self._handle_gesture_event(event):
+                return True
+        return super().viewportEvent(event)
+
+    def event(self, event: Any) -> bool:
+        event_type = event.type()
+        if event_type == QEvent.Type.NativeGesture:
+            if self._handle_native_gesture(event):
+                return True
+        elif event_type == QEvent.Type.Gesture:
+            if self._handle_gesture_event(event):
+                return True
+        return super().event(event)
+
+    def wheelEvent(self, event: Any) -> None:
+        if not self._has_pixmap:
+            super().wheelEvent(event)
+            return
+        if bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            delta = event.angleDelta().y() or event.pixelDelta().y()
+            if delta != 0:
+                self.apply_zoom_factor(1.0015**delta)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:
+        if self._has_pixmap:
+            self.reset_zoom()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if self._has_pixmap and self._is_fitted:
+            self.reset_zoom()
+
+
 class MainWindow(_WindowBase):
     def __init__(
         self,
@@ -174,8 +346,15 @@ class MainWindow(_WindowBase):
         self.statusBar().showMessage("Sẵn sàng")
 
     def _build_controls_bar(self) -> Any:
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        container = QVBoxLayout()
+        container.setContentsMargins(0, 0, 0, 0)
+        container.setSpacing(6)
+
+        config_row = QHBoxLayout()
+        config_row.setSpacing(10)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(10)
 
         self.preset_combo = QComboBox()
         for spec in self._factory.PRESETS:
@@ -188,6 +367,23 @@ class MainWindow(_WindowBase):
         self.recognizer_combo.currentIndexChanged.connect(
             self._on_pipeline_config_changed
         )
+
+        self.language_combo = QComboBox()
+        self.language_combo.addItem("Tự động (vie+eng / eng)", "auto")
+        self.language_combo.addItem("Tiếng Anh (eng)", "eng")
+        self.language_combo.addItem("Việt + Anh (vie+eng)", "vie+eng")
+        self.language_combo.currentIndexChanged.connect(
+            self._on_pipeline_config_changed
+        )
+
+        self.label_mode_combo = QComboBox()
+        self.label_mode_combo.addItem("Chỉ hiện số #STT", "index")
+        self.label_mode_combo.addItem("Nhãn đầy đủ", "full")
+        self.label_mode_combo.currentIndexChanged.connect(self._on_label_mode_changed)
+
+        self.watermark_checkbox = QCheckBox("Khử watermark màu")
+        self.watermark_checkbox.setChecked(False)
+        self.watermark_checkbox.stateChanged.connect(self._on_pipeline_config_changed)
 
         self.cnn_weights_btn = QPushButton("Trọng số CNN (.pth)")
         self.cnn_weights_btn.clicked.connect(self._select_cnn_weights)
@@ -210,18 +406,28 @@ class MainWindow(_WindowBase):
         self.save_btn = QPushButton("Lưu Kết Quả")
         self.save_btn.clicked.connect(self._save_displayed_image)
 
-        row.addWidget(QLabel("Cấu hình:"))
-        row.addWidget(self.preset_combo, stretch=2)
-        row.addWidget(QLabel("Bộ đọc OCR:"))
-        row.addWidget(self.recognizer_combo, stretch=1)
-        row.addWidget(self.cnn_weights_btn)
-        row.addWidget(self.east_weights_btn)
-        row.addWidget(self.open_image_btn)
-        row.addWidget(self.open_video_btn)
-        row.addWidget(self.camera_btn)
-        row.addWidget(self.stop_btn)
-        row.addWidget(self.save_btn)
-        return row
+        config_row.addWidget(QLabel("Cấu hình:"))
+        config_row.addWidget(self.preset_combo, stretch=3)
+        config_row.addWidget(QLabel("Bộ đọc OCR:"))
+        config_row.addWidget(self.recognizer_combo, stretch=2)
+        config_row.addWidget(QLabel("Ngôn ngữ:"))
+        config_row.addWidget(self.language_combo, stretch=2)
+        config_row.addWidget(QLabel("Nhãn:"))
+        config_row.addWidget(self.label_mode_combo, stretch=1)
+        config_row.addWidget(self.watermark_checkbox)
+
+        action_row.addWidget(self.cnn_weights_btn)
+        action_row.addWidget(self.east_weights_btn)
+        action_row.addStretch(1)
+        action_row.addWidget(self.open_image_btn)
+        action_row.addWidget(self.open_video_btn)
+        action_row.addWidget(self.camera_btn)
+        action_row.addWidget(self.stop_btn)
+        action_row.addWidget(self.save_btn)
+
+        container.addLayout(config_row)
+        container.addLayout(action_row)
+        return container
 
     def _build_main_splitter(self) -> Any:
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -234,6 +440,7 @@ class MainWindow(_WindowBase):
         self.fps_label = QLabel("FPS: 0.0")
         self.latency_label = QLabel("Độ trễ: 0.0 ms")
         self.count_label = QLabel("Số vùng chữ: 0")
+        self.zoom_label = QLabel("Zoom: 100%")
         self.stage_label = QLabel("Đang xem: Ảnh kết quả")
         self.reset_view_btn = QPushButton("Xem Ảnh Kết Quả")
         self.reset_view_btn.clicked.connect(self._show_overlay_view)
@@ -241,17 +448,18 @@ class MainWindow(_WindowBase):
         metrics_row.addWidget(self.fps_label)
         metrics_row.addWidget(self.latency_label)
         metrics_row.addWidget(self.count_label)
+        metrics_row.addWidget(self.zoom_label)
         metrics_row.addWidget(self.stage_label, stretch=1)
         metrics_row.addWidget(self.reset_view_btn)
         left_layout.addLayout(metrics_row)
 
-        self.preview_label = QLabel("Chọn Ảnh, Video hoặc Bật Camera để bắt đầu")
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumSize(640, 420)
-        self.preview_label.setStyleSheet(
-            "background-color: #1e1e1e; color: #dcdcdc; border: 1px solid #3c3c3c;"
+        self.preview_view = ZoomableImageView(
+            "Chọn Ảnh, Video hoặc Bật Camera để bắt đầu"
         )
-        left_layout.addWidget(self.preview_label, stretch=1)
+        self.preview_view.setMinimumSize(640, 420)
+        self.preview_view.zoom_changed.connect(self._on_zoom_changed)
+        self.preview_label = self.preview_view
+        left_layout.addWidget(self.preview_view, stretch=1)
 
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
@@ -321,12 +529,18 @@ class MainWindow(_WindowBase):
     def _try_build_active_pipeline(self) -> Any | None:
         preset_key = str(self.preset_combo.currentData())
         recognizer_kind = str(self.recognizer_combo.currentData())
+        language = str(self.language_combo.currentData())
+        overlay_label_mode = str(self.label_mode_combo.currentData())
+        suppress_watermark = bool(self.watermark_checkbox.isChecked())
         try:
             pipeline = self._factory.build_pipeline(
                 preset_key=preset_key,
                 recognizer_kind=recognizer_kind,
                 cnn_weights_path=self._cnn_weights_path,
                 east_model_path=self._east_model_path,
+                language=language,
+                overlay_label_mode=overlay_label_mode,
+                suppress_watermark=suppress_watermark,
             )
             if recognizer_kind == "tesseract" and resolve_tesseract_cmd() is None:
                 self.statusBar().showMessage(
@@ -336,6 +550,10 @@ class MainWindow(_WindowBase):
         except Exception as exc:
             self.statusBar().showMessage(f"Lỗi cấu hình: {exc}")
             return None
+
+    def _on_label_mode_changed(self) -> None:
+        if self._last_result is not None:
+            self._show_overlay_view()
 
     def _on_pipeline_config_changed(self) -> None:
         pipeline = self._try_build_active_pipeline()
@@ -408,7 +626,9 @@ class MainWindow(_WindowBase):
     def run_on_image(self, image: np.ndarray) -> None:
         self._stop_worker()
         self._current_image = image.copy()
-        self._display_main_image(self._current_image, "Ảnh gốc (Đang xử lý...)")
+        self._display_main_image(
+            self._current_image, "Ảnh gốc (Đang xử lý...)", reset_zoom=True
+        )
         pipeline = self._try_build_active_pipeline()
         if pipeline is None or self._worker is None:
             QMessageBox.warning(
@@ -466,26 +686,30 @@ class MainWindow(_WindowBase):
             ),
             None,
         )
-        target_image = (
-            overlay_artifact.image
-            if overlay_artifact is not None
-            else self._last_result.preprocessed_image
+        label_mode = str(self.label_mode_combo.currentData())
+        target_image = draw_ocr_overlay(
+            self._last_result.preprocessed_image,
+            self._last_result.detections,
+            label_mode=label_mode,
         )
         stage_title = (
             overlay_artifact.stage_name if overlay_artifact is not None else "overlay"
         )
         self._display_main_image(target_image, stage_title)
 
-    def _display_main_image(self, image: np.ndarray, stage_name: str) -> None:
+    def _on_zoom_changed(self, zoom_factor: float) -> None:
+        self.zoom_label.setText(f"Zoom: {round(zoom_factor * 100)}%")
+
+    def _display_main_image(
+        self,
+        image: np.ndarray,
+        stage_name: str,
+        reset_zoom: bool = False,
+    ) -> None:
         self._displayed_image = image.copy()
         self.stage_label.setText(f"Đang xem: {stage_name}")
         pixmap = QPixmap.fromImage(ndarray_to_qimage(image))
-        scaled = pixmap.scaled(
-            self.preview_label.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.preview_label.setPixmap(scaled)
+        self.preview_view.set_pixmap(pixmap, reset_zoom=reset_zoom)
 
     def _populate_results_table(self, result: PipelineResult) -> None:
         self.results_table.setRowCount(len(result.detections))
@@ -690,12 +914,6 @@ class MainWindow(_WindowBase):
             self._feedback_worker.stop_sync()
             self._feedback_worker.wait(3000)
 
-    def resizeEvent(self, event: Any) -> None:
-        super().resizeEvent(event)
-        if self._displayed_image is not None:
-            current_view = self.stage_label.text().replace("Đang xem: ", "", 1)
-            self._display_main_image(self._displayed_image, current_view)
-
     def closeEvent(self, event: Any) -> None:
         self._stop_worker()
         self._stop_feedback_worker()
@@ -711,7 +929,7 @@ def main() -> int:
     _require_pyqt6()
     app = QApplication(sys.argv)
     window = MainWindow()
-    window.show()
+    window.showMaximized()
     return int(app.exec())
 
 
