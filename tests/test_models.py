@@ -251,6 +251,51 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         self.assertGreaterEqual(len(ruled_boxes), 2)
         self.assertTrue(all(box.height < 60 for box in ruled_boxes))
 
+    def test_blackhat_sobel_detects_single_digits_and_faint_bottom_text(self) -> None:
+        receipt = np.full((180, 320, 3), 220, dtype=np.uint8)
+        cv2.putText(
+            receipt,
+            "1",
+            (40, 60),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (40, 40, 40),
+            2,
+        )
+        cv2.putText(
+            receipt,
+            "6",
+            (240, 60),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (40, 40, 40),
+            2,
+        )
+        cv2.putText(
+            receipt,
+            "THONG TIN KHACH HANG",
+            (20, 168),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (130, 130, 130),
+            1,
+        )
+        detector = ClassicalMorphologyTextDetector(
+            edge_method="blackhat_sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            min_width=5,
+            min_height=8,
+            min_area=45,
+            min_aspect_ratio=0.18,
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
+        boxes = detector.detect(receipt)
+        self.assertTrue(any(box.x_min < 60 and box.y_min < 70 for box in boxes))
+        self.assertTrue(any(box.x_min > 220 and box.y_min < 70 for box in boxes))
+        self.assertTrue(any(box.y_min > 140 for box in boxes))
+
     def test_east_detector_decodes_mock_outputs_and_scales_boxes(self) -> None:
         scores = np.zeros((1, 1, 80, 80), dtype=np.float32)
         geometry = np.zeros((1, 5, 80, 80), dtype=np.float32)
@@ -537,6 +582,50 @@ class DeepCNNModelTests(unittest.TestCase):
             with patch("torch.load", return_value=checkpoint):
                 detector = HybridCNNTextDetector(weights_path="fake.pth")
                 self.assertEqual(detector.name, "hybrid_cnn")
+
+    def test_resolve_ocr_language_and_disable_dawg_flag(self) -> None:
+        from src.recognition import resolve_ocr_language
+
+        recorded_configs: list[str] = []
+
+        def fake_image_to_data(*args, **kwargs):
+            recorded_configs.append(str(kwargs.get("config", "")))
+            return {"text": ["muoi"], "conf": ["91"]}
+
+        eng_only_backend = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            get_languages=lambda config="": ["eng", "osd"],
+            image_to_data=fake_image_to_data,
+        )
+        vie_backend = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            get_languages=lambda config="": ["eng", "vie", "osd"],
+            image_to_data=fake_image_to_data,
+        )
+        self.assertEqual(
+            resolve_ocr_language("auto", ocr_backend=eng_only_backend), "eng"
+        )
+        self.assertEqual(
+            resolve_ocr_language("auto", ocr_backend=vie_backend), "vie+eng"
+        )
+        self.assertEqual(
+            resolve_ocr_language("vie+eng", ocr_backend=eng_only_backend), "eng"
+        )
+
+        recognizer = TesseractTextRecognizer(
+            language="auto",
+            ocr_backend=eng_only_backend,
+            disable_dawg=True,
+        )
+        text, conf = recognizer.recognize(np.full((32, 64), 200, dtype=np.uint8))
+        self.assertEqual(text, "muoi")
+        self.assertGreater(conf, 0.8)
+        self.assertTrue(
+            any(
+                "load_system_dawg=0" in cfg and "load_freq_dawg=0" in cfg
+                for cfg in recorded_configs
+            )
+        )
 
 
 if __name__ == "__main__":

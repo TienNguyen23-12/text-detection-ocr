@@ -4,12 +4,16 @@ from src.recognition.character_cnn import (
     HuMomentsCharacterClassifier,
     segment_characters,
 )
-from src.recognition.tesseract_ocr import TesseractTextRecognizer
+from src.recognition.tesseract_ocr import (
+    TesseractTextRecognizer,
+    resolve_ocr_language,
+)
 
 __all__ = [
     "CharacterCNNNet",
     "CharacterCNNRecognizer",
     "HuMomentsCharacterClassifier",
     "TesseractTextRecognizer",
+    "resolve_ocr_language",
     "segment_characters",
 ]

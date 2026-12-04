@@ -28,7 +28,10 @@ detection:
 recognition:
   roi_height: 32
   roi_padding_px: 4
-  language: eng
+  roi_padding_x: 4
+  roi_padding_y: 2
+  language: auto
+  disable_dawg: true
 
 evaluation:
   iou_threshold: 0.5

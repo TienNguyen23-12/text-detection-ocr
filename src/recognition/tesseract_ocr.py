@@ -17,6 +17,38 @@ def _load_pytesseract() -> Any:
         ) from exc
 
 
+def resolve_ocr_language(
+    preferred: str = "auto",
+    tesseract_cmd: str | None = None,
+    ocr_backend: Any | None = None,
+) -> str:
+    requested = preferred.strip()
+    if not requested:
+        return "eng"
+    if requested != "auto" and "+" not in requested and requested == "eng":
+        return "eng"
+
+    try:
+        backend = ocr_backend if ocr_backend is not None else _load_pytesseract()
+        if tesseract_cmd and hasattr(backend, "pytesseract"):
+            backend.pytesseract.tesseract_cmd = tesseract_cmd
+        available = set(backend.get_languages(config=""))
+    except Exception:
+        return "eng"
+
+    if requested == "auto":
+        if {"vie", "eng"}.issubset(available):
+            return "vie+eng"
+        return "eng"
+
+    requested_parts = [part.strip() for part in requested.split("+") if part.strip()]
+    if requested_parts and all(part in available for part in requested_parts):
+        return "+".join(requested_parts)
+    if "eng" in available:
+        return "eng"
+    return requested
+
+
 class TesseractTextRecognizer(BaseTextRecognizer):
     def __init__(
         self,
@@ -31,6 +63,7 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         border_pad_px: int = 12,
         early_accept_confidence: float = 0.78,
         disable_dictionary: bool = False,
+        disable_dawg: bool = False,
     ) -> None:
         if not language.strip():
             raise ValueError("language must be a non-empty string")
@@ -45,7 +78,15 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         if min_ocr_height < 0 or border_pad_px < 0:
             raise ValueError("min_ocr_height and border_pad_px must be >= 0")
 
-        self._language = language.strip()
+        self._language = (
+            resolve_ocr_language(
+                preferred=language,
+                tesseract_cmd=tesseract_cmd,
+                ocr_backend=ocr_backend,
+            )
+            if language.strip() == "auto"
+            else language.strip()
+        )
         self._psm = psm
         self._oem = oem
         self._min_confidence = min_confidence
@@ -55,7 +96,7 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         self._min_ocr_height = min_ocr_height
         self._border_pad_px = border_pad_px
         self._early_accept_confidence = early_accept_confidence
-        self._disable_dictionary = disable_dictionary
+        self._disable_dictionary = disable_dictionary or disable_dawg
 
     @property
     def name(self) -> str:
@@ -254,11 +295,12 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         if not self._adaptive_psm:
             return (self._psm,)
         aspect_ratio = width / float(max(1, height))
-        ordered = (
-            (6, 11, self._psm)
-            if (height >= 36 and aspect_ratio < 3.5)
-            else (self._psm, 6)
-        )
+        if aspect_ratio < 0.8:
+            ordered: tuple[int, ...] = (10, 8, self._psm, 6, 11)
+        elif height >= 36 and aspect_ratio < 3.5:
+            ordered = (6, 11, self._psm)
+        else:
+            ordered = (self._psm, 6)
         unique: list[int] = []
         for candidate in ordered:
             if candidate not in unique:

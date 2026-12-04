@@ -1,9 +1,11 @@
+import argparse
 import csv
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
+import cv2
 import numpy as np
 
 from src.core.image_utils import validate_image
@@ -17,6 +19,7 @@ from src.core.models import EvaluationMetrics, RecognizedText
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
     AdaptiveMedianDenoisePreprocessor,
+    ChromaticWatermarkSuppressionPreprocessor,
     ClaheContrastPreprocessor,
     DeskewPreprocessor,
     DocumentAugmentor,
@@ -71,6 +74,7 @@ class AblationRunner:
         self._augmentor = DocumentAugmentor() if augmentor is None else augmentor
 
     def build_default_ablation_configs(self) -> dict[str, list[BasePreprocessor]]:
+        watermark = ChromaticWatermarkSuppressionPreprocessor()
         denoise = AdaptiveMedianDenoisePreprocessor(max_kernel_size=7)
         contrast = ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8))
         homomorphic = HomomorphicIlluminationPreprocessor(
@@ -82,16 +86,18 @@ class AblationRunner:
         deskew = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
         return {
             "no_preprocessing": [],
+            "watermark_suppression_only": [watermark],
             "denoise_only": [denoise],
             "contrast_clahe_only": [contrast],
             "homomorphic_only": [homomorphic],
             "unsharp_only": [unsharp],
             "deskew_only": [deskew],
-            "full_dip": [denoise, contrast, unsharp, deskew],
-            "full_dip_without_denoise": [contrast, unsharp, deskew],
-            "full_dip_without_contrast": [denoise, unsharp, deskew],
-            "full_dip_without_unsharp": [denoise, contrast, deskew],
-            "full_dip_without_deskew": [denoise, contrast, unsharp],
+            "full_dip": [watermark, denoise, contrast, unsharp, deskew],
+            "full_dip_without_watermark": [denoise, contrast, unsharp, deskew],
+            "full_dip_without_denoise": [watermark, contrast, unsharp, deskew],
+            "full_dip_without_contrast": [watermark, denoise, unsharp, deskew],
+            "full_dip_without_unsharp": [watermark, denoise, contrast, deskew],
+            "full_dip_without_deskew": [watermark, denoise, contrast, unsharp],
         }
 
     def build_default_robustness_configs(self) -> dict[str, list[BasePreprocessor]]:
@@ -276,3 +282,102 @@ class AblationRunner:
             metrics=metrics,
             avg_latency_ms=avg_latency,
         )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run DIP ablation and 6-condition robustness experiments"
+    )
+    parser.add_argument("--dataset-dir", type=Path, required=True)
+    parser.add_argument(
+        "--cnn-weights", type=Path, default=Path("outputs/best_text_cnn.pth")
+    )
+    parser.add_argument("--tesseract-cmd", type=str, default=None)
+    parser.add_argument("--language", type=str, default="auto")
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs/ablation"))
+    parser.add_argument("--max-samples", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    from src.app.worker import resolve_tesseract_cmd
+    from src.detection import ClassicalMorphologyTextDetector, HybridCNNTextDetector
+    from src.evaluation.dataset import ICDAR2015DatasetLoader
+    from src.evaluation.metrics import OCREvaluator
+    from src.recognition import TesseractTextRecognizer, resolve_ocr_language
+
+    args = build_arg_parser().parse_args(argv)
+    if not args.dataset_dir.exists():
+        raise FileNotFoundError(f"Dataset directory not found: {args.dataset_dir}")
+
+    loader = ICDAR2015DatasetLoader()
+    samples = loader.load_multiple([(args.dataset_dir.name, args.dataset_dir)])
+    if args.max_samples is not None:
+        samples = samples[: args.max_samples]
+    if not samples:
+        raise ValueError(f"No samples found in {args.dataset_dir}")
+
+    images: list[np.ndarray] = []
+    ground_truths: list[list[RecognizedText]] = []
+    for sample in samples:
+        image = cv2.imread(str(sample.image_path))
+        if image is None:
+            continue
+        gt_items = [
+            RecognizedText(box=ann.box, text=ann.transcription, confidence=1.0)
+            for ann in sample.annotations
+            if ann.legible
+        ]
+        images.append(image)
+        ground_truths.append(gt_items)
+
+    proposal_detector = ClassicalMorphologyTextDetector(
+        edge_method="blackhat_sobel",
+        morph_kernel_size=(15, 1),
+        open_kernel_size=(2, 2),
+        min_width=5,
+        min_height=8,
+        min_area=45,
+        max_area_ratio=0.35,
+        min_aspect_ratio=0.18,
+        max_aspect_ratio=40.0,
+        suppress_border_lines=True,
+    )
+    detector: BaseTextDetector = (
+        HybridCNNTextDetector(
+            proposal_detector=proposal_detector,
+            weights_path=args.cnn_weights,
+            confidence_threshold=0.45,
+        )
+        if args.cnn_weights is not None and args.cnn_weights.is_file()
+        else proposal_detector
+    )
+    tesseract_cmd = args.tesseract_cmd or resolve_tesseract_cmd()
+    resolved_lang = resolve_ocr_language(args.language, tesseract_cmd=tesseract_cmd)
+    recognizer = TesseractTextRecognizer(
+        language=resolved_lang,
+        tesseract_cmd=tesseract_cmd,
+        disable_dawg=True,
+    )
+    runner = AblationRunner(
+        detector=detector,
+        recognizer=recognizer,
+        evaluator=OCREvaluator(iou_threshold=0.5),
+    )
+
+    ablation_results = runner.run_ablation(images, ground_truths)
+    robustness_results = runner.run_robustness(images, ground_truths, seed=args.seed)
+    ablation_csv = runner.export_csv(
+        ablation_results, args.output_dir / "ablation_results.csv"
+    )
+    robustness_csv = runner.export_csv(
+        robustness_results, args.output_dir / "robustness_results.csv"
+    )
+    print(f"Exported {ablation_csv} ({len(ablation_results)} rows)")
+    print(f"Exported {robustness_csv} ({len(robustness_results)} rows)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

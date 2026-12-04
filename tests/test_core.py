@@ -165,19 +165,31 @@ class ImageUtilsTests(unittest.TestCase):
         )
         self.assertIsNone(crop_bounding_box(image, outside_box))
 
+        asym_box = BoundingBox(x_min=20, y_min=20, x_max=40, y_max=30, confidence=0.9)
+        asym_crop = crop_bounding_box(image, asym_box, padding_x=4, padding_y=2)
+        self.assertIsNotNone(asym_crop)
+        self.assertEqual(asym_crop.shape, (14, 28, 3))
+
     def test_draw_ocr_overlay_does_not_mutate_source(self) -> None:
         image = np.zeros((64, 64, 3), dtype=np.uint8)
         items = [
             RecognizedText(
-                box=BoundingBox(x_min=5, y_min=5, x_max=40, y_max=25, confidence=0.92),
+                box=BoundingBox(x_min=5, y_min=15, x_max=40, y_max=35, confidence=0.92),
                 text="TEST",
                 confidence=0.92,
             )
         ]
         rendered = draw_ocr_overlay(image, items)
+        rendered_index = draw_ocr_overlay(image, items, label_mode="index")
+        rendered_none = draw_ocr_overlay(image, items, label_mode="none")
         self.assertEqual(rendered.shape, image.shape)
+        self.assertEqual(rendered_index.shape, image.shape)
+        self.assertEqual(rendered_none.shape, image.shape)
         self.assertEqual(int(image.sum()), 0)
         self.assertGreater(int(rendered.sum()), 0)
+        self.assertGreater(int(rendered_index.sum()), 0)
+        with self.assertRaises(ValueError):
+            draw_ocr_overlay(image, items, label_mode="invalid")
 
     def test_sort_boxes_reading_order_handles_row_jitter_left_to_right(self) -> None:
         boxes = [

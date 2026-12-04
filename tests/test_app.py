@@ -10,7 +10,12 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from src.app.qt_app import MainWindow, load_image_bgr, ndarray_to_qimage
+from src.app.qt_app import (
+    MainWindow,
+    ZoomableImageView,
+    load_image_bgr,
+    ndarray_to_qimage,
+)
 from src.app.worker import (
     FeedbackSyncWorker,
     PipelineFactory,
@@ -398,6 +403,88 @@ class PyQt6AppTests(unittest.TestCase):
             self._app.processEvents()
             window.close()
             self.assertFalse(worker.isRunning())
+
+    def test_zoomable_image_view_supports_touchpad_gestures_and_reset(self) -> None:
+        from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+        from PyQt6.QtGui import (
+            QMouseEvent,
+            QNativeGestureEvent,
+            QPixmap,
+            QPointingDevice,
+            QWheelEvent,
+        )
+
+        view = ZoomableImageView("Empty")
+        view.resize(640, 420)
+        self.assertIsNone(view.pixmap())
+
+        image = self._build_document_image()
+        pixmap = QPixmap.fromImage(ndarray_to_qimage(image))
+        view.set_pixmap(pixmap, reset_zoom=True)
+        self.assertIsNotNone(view.pixmap())
+        self.assertAlmostEqual(view.zoom_factor, 1.0, places=4)
+
+        native_zoom = QNativeGestureEvent(
+            Qt.NativeGestureType.ZoomNativeGesture,
+            QPointingDevice.primaryPointingDevice(),
+            2,
+            QPointF(100.0, 100.0),
+            QPointF(100.0, 100.0),
+            QPointF(100.0, 100.0),
+            0.5,
+            QPointF(0.0, 0.0),
+        )
+        view.viewportEvent(native_zoom)
+        self.assertAlmostEqual(view.zoom_factor, 1.5, places=3)
+
+        wheel_zoom = QWheelEvent(
+            QPointF(100.0, 100.0),
+            QPointF(100.0, 100.0),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.ControlModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        view.wheelEvent(wheel_zoom)
+        self.assertGreater(view.zoom_factor, 1.5)
+
+        zoomed_level = view.zoom_factor
+        view.set_pixmap(pixmap, reset_zoom=False)
+        self.assertAlmostEqual(view.zoom_factor, zoomed_level, places=4)
+
+        view.apply_zoom_factor(100.0)
+        self.assertAlmostEqual(view.zoom_factor, view.MAX_ZOOM_FACTOR, places=4)
+        view.apply_zoom_factor(0.001)
+        self.assertAlmostEqual(view.zoom_factor, view.MIN_ZOOM_FACTOR, places=4)
+
+        dbl_click = QMouseEvent(
+            QEvent.Type.MouseButtonDblClick,
+            QPointF(50.0, 50.0),
+            QPointF(50.0, 50.0),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        view.mouseDoubleClickEvent(dbl_click)
+        self.assertAlmostEqual(view.zoom_factor, 1.0, places=4)
+        view.close()
+
+    def test_main_window_zoom_label_updates_on_preview_zoom(self) -> None:
+        window = MainWindow(feedback_workflow=None)
+        image = self._build_document_image()
+        window._display_main_image(image, "preview", reset_zoom=True)
+        self.assertEqual(window.zoom_label.text(), "Zoom: 100%")
+
+        window.preview_view.apply_zoom_factor(2.0)
+        self._app.processEvents()
+        self.assertEqual(window.zoom_label.text(), "Zoom: 200%")
+
+        window.preview_view.reset_zoom()
+        self._app.processEvents()
+        self.assertEqual(window.zoom_label.text(), "Zoom: 100%")
+        window.close()
 
 
 if __name__ == "__main__":
