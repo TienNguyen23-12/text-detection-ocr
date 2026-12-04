@@ -505,7 +505,27 @@ class DeepCNNModelTests(unittest.TestCase):
         import torch
 
         torch.manual_seed(0)
-        net = TextRegionCNN(input_size=(32, 64), in_channels=1, num_classes=2)
+        net = TextRegionCNN(
+            input_size=(32, 64), in_channels=1, num_classes=2, dropout=0.3
+        )
+        state_keys = set(net.state_dict().keys())
+        self.assertEqual(
+            state_keys,
+            {
+                "features.0.weight",
+                "features.0.bias",
+                "features.3.weight",
+                "features.3.bias",
+                "features.6.weight",
+                "features.6.bias",
+                "classifier.1.weight",
+                "classifier.1.bias",
+                "classifier.3.weight",
+                "classifier.3.bias",
+            },
+        )
+        with self.assertRaises(ValueError):
+            TextRegionCNN(dropout=1.0)
         batch = torch.randn(3, 1, 32, 64)
         logits = net(batch)
         self.assertEqual(tuple(logits.shape), (3, 2))

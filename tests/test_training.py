@@ -94,7 +94,17 @@ class ConfigLoaderTests(unittest.TestCase):
         training_cfg = TrainingConfig.from_config_dict(merged)
         self.assertEqual(training_cfg.epochs, 5)
         self.assertEqual(training_cfg.batch_size, 128)
-        self.assertEqual(training_cfg.hard_negatives_per_image, 2)
+        self.assertEqual(training_cfg.negatives_per_image, 6)
+        self.assertEqual(training_cfg.hard_negatives_per_image, 4)
+        self.assertAlmostEqual(training_cfg.weight_decay, 0.0005)
+        self.assertAlmostEqual(training_cfg.label_smoothing, 0.05)
+        self.assertAlmostEqual(training_cfg.dropout, 0.3)
+        self.assertEqual(training_cfg.early_stopping_patience, 5)
+        self.assertEqual(training_cfg.lr_scheduler_patience, 2)
+        self.assertEqual(training_cfg.checkpoint_metric, "val_loss")
+        self.assertTrue(training_cfg.use_class_weights)
+        self.assertTrue(training_cfg.adaptive_negatives)
+        self.assertFalse(training_cfg.offline_augment_positives)
         self.assertEqual(training_cfg.max_patches_per_source, 150000)
         self.assertEqual(training_cfg.patch_shard_size, 2000)
         self.assertEqual(training_cfg.num_workers, 0)
@@ -521,13 +531,185 @@ class TextRegionCNNTrainerTests(unittest.TestCase):
                 "training": {
                     "epochs": 10,
                     "weight_decay": 0.0005,
+                    "label_smoothing": 0.1,
+                    "dropout": 0.25,
                     "early_stopping_patience": 3,
+                    "lr_scheduler_patience": 2,
+                    "checkpoint_metric": "val_loss",
                 }
             }
         )
         self.assertAlmostEqual(parsed.weight_decay, 0.0005)
+        self.assertAlmostEqual(parsed.label_smoothing, 0.1)
+        self.assertAlmostEqual(parsed.dropout, 0.25)
         self.assertEqual(parsed.early_stopping_patience, 3)
+        self.assertEqual(parsed.lr_scheduler_patience, 2)
+        self.assertEqual(parsed.checkpoint_metric, "val_loss")
         with self.assertRaises(ValueError):
             TrainingConfig(weight_decay=-0.1)
         with self.assertRaises(ValueError):
             TrainingConfig(early_stopping_patience=-1)
+        with self.assertRaises(ValueError):
+            TrainingConfig(label_smoothing=1.0)
+        with self.assertRaises(ValueError):
+            TrainingConfig(dropout=1.0)
+        with self.assertRaises(ValueError):
+            TrainingConfig(checkpoint_metric="unknown")
+
+    def test_extract_uint8_patches_skips_negatives_on_word_crop_and_scales_adaptive(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            crop_img_path = tmp_root / "word_01.png"
+            cv2.imwrite(
+                str(crop_img_path),
+                np.full((40, 120, 3), 240, dtype=np.uint8),
+            )
+            word_crop_sample = DatasetSample(
+                image_path=crop_img_path,
+                gt_path=None,
+                split="train",
+                width=120,
+                height=40,
+                extension=".png",
+                annotations=[
+                    TextAnnotation(
+                        box=BoundingBox(x_min=0, y_min=0, x_max=120, y_max=40),
+                        transcription="WORD",
+                        legible=True,
+                    )
+                ],
+                source="synthtext",
+            )
+            scene_img_path = tmp_root / "scene_01.png"
+            cv2.imwrite(
+                str(scene_img_path),
+                np.full((240, 320, 3), 240, dtype=np.uint8),
+            )
+            dense_boxes = [
+                TextAnnotation(
+                    box=BoundingBox(
+                        x_min=10 + idx * 45,
+                        y_min=15,
+                        x_max=45 + idx * 45,
+                        y_max=40,
+                    ),
+                    transcription=f"W{idx}",
+                    legible=True,
+                )
+                for idx in range(5)
+            ]
+            scene_sample = DatasetSample(
+                image_path=scene_img_path,
+                gt_path=None,
+                split="train",
+                width=320,
+                height=240,
+                extension=".png",
+                annotations=dense_boxes,
+                source="icdar2015",
+            )
+
+            builder = TextPatchDatasetBuilder()
+            _, crop_labels = builder.extract_uint8_patches(
+                samples=[word_crop_sample],
+                patch_size=(32, 64),
+                negatives_per_image=4,
+                hard_negatives_per_image=2,
+                seed=7,
+            )
+            _, scene_labels = builder.extract_uint8_patches(
+                samples=[scene_sample],
+                patch_size=(32, 64),
+                negatives_per_image=2,
+                hard_negatives_per_image=1,
+                adaptive_negatives=True,
+                seed=7,
+            )
+
+        self.assertEqual(int((crop_labels == 1).sum()), 1)
+        self.assertEqual(int((crop_labels == 0).sum()), 0)
+        self.assertEqual(int((scene_labels == 1).sum()), 5)
+        self.assertGreater(int((scene_labels == 0).sum()), 3)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
+    def test_trainer_val_loss_checkpoint_and_test_split_evaluation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            train_samples = [
+                _write_synthetic_sample(
+                    tmp_root,
+                    f"train_{idx}",
+                    "TEXT",
+                    BoundingBox(x_min=20, y_min=25, x_max=120, y_max=60),
+                )
+                for idx in range(4)
+            ]
+            val_samples = [
+                _write_synthetic_sample(
+                    tmp_root,
+                    f"val_{idx}",
+                    "WORD",
+                    BoundingBox(x_min=30, y_min=30, x_max=130, y_max=65),
+                )
+                for idx in range(2)
+            ]
+            test_samples = [
+                _write_synthetic_sample(
+                    tmp_root,
+                    f"test_{idx}",
+                    "OCR",
+                    BoundingBox(x_min=25, y_min=25, x_max=125, y_max=60),
+                )
+                for idx in range(2)
+            ]
+            config = TrainingConfig(
+                epochs=2,
+                batch_size=4,
+                learning_rate=0.001,
+                weight_decay=0.0005,
+                label_smoothing=0.05,
+                dropout=0.3,
+                early_stopping_patience=2,
+                lr_scheduler_patience=1,
+                checkpoint_metric="val_loss",
+                use_class_weights=True,
+                adaptive_negatives=True,
+                patch_size=(32, 64),
+                negatives_per_image=2,
+                hard_negatives_per_image=1,
+                device="cpu",
+                augment_train=True,
+            )
+            trainer = TextRegionCNNTrainer(config=config)
+            output_dir = tmp_root / "outputs"
+
+            with patch(
+                "src.pipeline.train_text_cnn.plot_training_history"
+            ) as mocked_plot:
+                mocked_plot.side_effect = lambda history, out_path: out_path
+                summary = trainer.train(
+                    train_samples=train_samples,
+                    val_samples=val_samples,
+                    output_dir=output_dir,
+                )
+
+            with summary.history_csv_path.open(
+                "r", encoding="utf-8", newline=""
+            ) as handle:
+                rows = list(csv.DictReader(handle))
+
+            self.assertEqual(len(rows), 2)
+            self.assertIn("val_f1", rows[0])
+            self.assertIn("learning_rate", rows[0])
+            self.assertGreater(summary.best_val_loss, 0.0)
+
+            test_metrics = trainer.evaluate_patches(
+                samples=test_samples,
+                weights_path=summary.weights_path,
+            )
+            self.assertGreater(test_metrics.total_patches, 0)
+            self.assertGreaterEqual(test_metrics.accuracy, 0.0)
+            self.assertLessEqual(test_metrics.accuracy, 1.0)
+            self.assertGreaterEqual(test_metrics.f1_score, 0.0)

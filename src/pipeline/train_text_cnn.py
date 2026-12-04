@@ -1,5 +1,6 @@
 import argparse
 import csv
+import json
 import random
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -28,15 +29,36 @@ def _require_torch() -> tuple[Any, Any, Any]:
 
 
 class Uint8PatchDataset:
-    def __init__(self, images_tensor: Any, labels_tensor: Any) -> None:
+    def __init__(
+        self,
+        images_tensor: Any,
+        labels_tensor: Any,
+        augment: bool = False,
+        seed: int = 42,
+        torch_mod: Any = None,
+    ) -> None:
         self._images = images_tensor
         self._labels = labels_tensor
+        self._augment = augment
+        self._rng = random.Random(seed)
+        if torch_mod is None and augment:
+            torch_mod, _, _ = _require_torch()
+        self._torch = torch_mod
 
     def __len__(self) -> int:
         return int(self._labels.size(0))
 
     def __getitem__(self, index: int) -> tuple[Any, Any]:
-        return self._images[index].float().div_(255.0), self._labels[index]
+        tensor = self._images[index].float().div_(255.0)
+        if self._augment:
+            alpha = self._rng.uniform(0.85, 1.15)
+            beta = self._rng.uniform(-0.06, 0.06)
+            tensor = tensor.mul(alpha).add_(beta)
+            noise_std = self._rng.uniform(0.0, 0.025)
+            if noise_std > 0.005 and self._torch is not None:
+                tensor = tensor.add_(self._torch.randn_like(tensor) * noise_std)
+            tensor = tensor.clamp_(0.0, 1.0)
+        return tensor, self._labels[index]
 
 
 def _load_pyplot() -> Any:
@@ -77,6 +99,20 @@ class EpochMetrics:
     train_accuracy: float
     val_loss: float
     val_accuracy: float
+    val_f1: float = 0.0
+    learning_rate: float = 0.0
+
+
+@dataclass(frozen=True)
+class PatchEvaluationMetrics:
+    loss: float
+    accuracy: float
+    precision: float
+    recall: float
+    f1_score: float
+    total_patches: int
+    positive_patches: int
+    negative_patches: int
 
 
 @dataclass(frozen=True)
@@ -87,6 +123,8 @@ class TrainingSummary:
     history_csv_path: Path
     plot_path: Path
     history: list[EpochMetrics]
+    best_val_loss: float = 0.0
+    best_val_f1: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -94,12 +132,21 @@ class TrainingConfig:
     epochs: int = 30
     batch_size: int = 32
     learning_rate: float = 0.001
-    weight_decay: float = 1e-4
-    early_stopping_patience: int = 0
+    weight_decay: float = 5e-4
+    label_smoothing: float = 0.05
+    dropout: float = 0.3
+    early_stopping_patience: int = 5
+    lr_scheduler_patience: int = 2
+    lr_scheduler_factor: float = 0.5
+    checkpoint_metric: str = "val_loss"
+    use_class_weights: bool = True
+    max_class_weight: float = 5.0
+    adaptive_negatives: bool = True
+    offline_augment_positives: bool = False
     patch_size: tuple[int, int] = (32, 64)
     roi_padding_px: int = 2
-    negatives_per_image: int = 5
-    hard_negatives_per_image: int = 0
+    negatives_per_image: int = 6
+    hard_negatives_per_image: int = 4
     max_negative_iou: float = 0.1
     max_patches_per_source: int | None = None
     patch_shard_size: int = 2000
@@ -118,8 +165,20 @@ class TrainingConfig:
             raise ValueError("learning_rate must be > 0")
         if self.weight_decay < 0.0:
             raise ValueError("weight_decay must be >= 0")
+        if not 0.0 <= self.label_smoothing < 1.0:
+            raise ValueError("label_smoothing must be in [0.0, 1.0)")
+        if not 0.0 <= self.dropout < 1.0:
+            raise ValueError("dropout must be in [0.0, 1.0)")
         if self.early_stopping_patience < 0:
             raise ValueError("early_stopping_patience must be >= 0")
+        if self.lr_scheduler_patience < 0:
+            raise ValueError("lr_scheduler_patience must be >= 0")
+        if not 0.0 < self.lr_scheduler_factor < 1.0:
+            raise ValueError("lr_scheduler_factor must be in (0.0, 1.0)")
+        if self.checkpoint_metric not in {"val_loss", "val_accuracy"}:
+            raise ValueError("checkpoint_metric must be 'val_loss' or 'val_accuracy'")
+        if self.max_class_weight < 1.0:
+            raise ValueError("max_class_weight must be >= 1.0")
         if self.negatives_per_image < 0:
             raise ValueError("negatives_per_image must be >= 0")
         if self.hard_negatives_per_image < 0:
@@ -147,13 +206,24 @@ class TrainingConfig:
             epochs=int(training_cfg.get("epochs", 30)),
             batch_size=int(training_cfg.get("batch_size", 32)),
             learning_rate=float(training_cfg.get("learning_rate", 0.001)),
-            weight_decay=float(training_cfg.get("weight_decay", 1e-4)),
-            early_stopping_patience=int(training_cfg.get("early_stopping_patience", 0)),
+            weight_decay=float(training_cfg.get("weight_decay", 5e-4)),
+            label_smoothing=float(training_cfg.get("label_smoothing", 0.05)),
+            dropout=float(training_cfg.get("dropout", 0.3)),
+            early_stopping_patience=int(training_cfg.get("early_stopping_patience", 5)),
+            lr_scheduler_patience=int(training_cfg.get("lr_scheduler_patience", 2)),
+            lr_scheduler_factor=float(training_cfg.get("lr_scheduler_factor", 0.5)),
+            checkpoint_metric=str(training_cfg.get("checkpoint_metric", "val_loss")),
+            use_class_weights=bool(training_cfg.get("use_class_weights", True)),
+            max_class_weight=float(training_cfg.get("max_class_weight", 5.0)),
+            adaptive_negatives=bool(training_cfg.get("adaptive_negatives", True)),
+            offline_augment_positives=bool(
+                training_cfg.get("offline_augment_positives", False)
+            ),
             patch_size=patch_size,
             roi_padding_px=int(training_cfg.get("roi_padding_px", 2)),
-            negatives_per_image=int(training_cfg.get("negatives_per_image", 5)),
+            negatives_per_image=int(training_cfg.get("negatives_per_image", 6)),
             hard_negatives_per_image=int(
-                training_cfg.get("hard_negatives_per_image", 0)
+                training_cfg.get("hard_negatives_per_image", 4)
             ),
             max_negative_iou=float(training_cfg.get("max_negative_iou", 0.1)),
             max_patches_per_source=max_patches,
@@ -245,6 +315,7 @@ class TextPatchDatasetBuilder:
         io_workers: int = 8,
         progress_interval: int = 5000,
         progress_label: str | None = None,
+        adaptive_negatives: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         if shard_size <= 0:
             raise ValueError("shard_size must be > 0")
@@ -268,6 +339,7 @@ class TextPatchDatasetBuilder:
                 io_workers=io_workers,
                 progress_interval=progress_interval,
                 progress_label=progress_label,
+                adaptive_negatives=adaptive_negatives,
             )
 
         shard_caps_list = self._allocate_shard_source_caps(
@@ -301,6 +373,7 @@ class TextPatchDatasetBuilder:
                 io_workers=io_workers,
                 progress_interval=shard_progress_interval,
                 progress_label=shard_label,
+                adaptive_negatives=adaptive_negatives,
             )
             if len(shard_labels) > 0:
                 shard_outputs.append((shard_images, shard_labels))
@@ -415,6 +488,7 @@ class TextPatchDatasetBuilder:
         progress_interval: int = 5000,
         progress_label: str | None = None,
         source_patch_caps: dict[str, int] | None = None,
+        adaptive_negatives: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         rng = random.Random(seed)
         patch_images: list[np.ndarray] = []
@@ -479,6 +553,7 @@ class TextPatchDatasetBuilder:
                         rng=rng,
                         patch_images=patch_images,
                         patch_labels=patch_labels,
+                        adaptive_negatives=adaptive_negatives,
                     )
                     source_counts[sample.source] = source_used + added_from_sample
                     processed_count += 1
@@ -540,6 +615,7 @@ class TextPatchDatasetBuilder:
         rng: random.Random,
         patch_images: list[np.ndarray],
         patch_labels: list[int],
+        adaptive_negatives: bool = False,
     ) -> int:
         gray = to_grayscale(image)
         gt_boxes = [ann.box for ann in sample.annotations]
@@ -565,19 +641,37 @@ class TextPatchDatasetBuilder:
                 patch_labels.append(1)
                 added_from_sample += 1
 
+        img_h, img_w = gray.shape[:2]
+        image_area = max(1, int(img_h) * int(img_w))
+        if self._is_full_frame_text_sample(sample, image_area, gt_boxes):
+            return added_from_sample
+
+        target_random_neg = negatives_per_image
+        target_hard_neg = hard_negatives_per_image
+        if adaptive_negatives and gt_boxes:
+            if negatives_per_image > 0:
+                target_random_neg = max(
+                    negatives_per_image, min(negatives_per_image * 4, len(gt_boxes))
+                )
+            if hard_negatives_per_image > 0:
+                target_hard_neg = max(
+                    hard_negatives_per_image,
+                    min(hard_negatives_per_image * 3, max(1, len(gt_boxes) // 2)),
+                )
+
         negative_boxes = self._sample_negative_boxes(
             image_shape=gray.shape[:2],
             gt_boxes=gt_boxes,
-            count=negatives_per_image,
+            count=target_random_neg,
             max_iou=max_negative_iou,
             rng=rng,
         )
-        if hard_negatives_per_image > 0:
+        if target_hard_neg > 0:
             negative_boxes.extend(
                 self._sample_hard_negative_boxes(
                     gray=gray,
                     gt_boxes=gt_boxes,
-                    count=hard_negatives_per_image,
+                    count=target_hard_neg,
                     max_iou=max_negative_iou,
                     rng=rng,
                 )
@@ -597,6 +691,16 @@ class TextPatchDatasetBuilder:
             added_from_sample += 1
 
         return added_from_sample
+
+    def _is_full_frame_text_sample(
+        self,
+        sample: DatasetSample,
+        image_area: int,
+        gt_boxes: list[BoundingBox],
+    ) -> bool:
+        if sample.source in {"synthtext", "iiit5k", "word_crop"}:
+            return True
+        return any((box.area / image_area) >= 0.85 for box in gt_boxes)
 
     def _augment_positive_roi(self, roi: np.ndarray, rng: random.Random) -> np.ndarray:
         alpha = rng.uniform(0.85, 1.15)
@@ -694,7 +798,15 @@ def save_history_csv(history: list[EpochMetrics], output_path: Path) -> Path:
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(
-            ["epoch", "train_loss", "train_accuracy", "val_loss", "val_accuracy"]
+            [
+                "epoch",
+                "train_loss",
+                "train_accuracy",
+                "val_loss",
+                "val_accuracy",
+                "val_f1",
+                "learning_rate",
+            ]
         )
         for item in history:
             writer.writerow(
@@ -704,6 +816,8 @@ def save_history_csv(history: list[EpochMetrics], output_path: Path) -> Path:
                     f"{item.train_accuracy:.6f}",
                     f"{item.val_loss:.6f}",
                     f"{item.val_accuracy:.6f}",
+                    f"{item.val_f1:.6f}",
+                    f"{item.learning_rate:.6f}",
                 ]
             )
     return csv_path
@@ -793,11 +907,12 @@ class TextRegionCNNTrainer:
                 max_patches_per_source=self._config.max_patches_per_source,
                 shard_size=self._config.patch_shard_size,
                 seed=self._config.seed,
-                augment_positives=self._config.augment_train,
+                augment_positives=self._config.offline_augment_positives,
                 skip_unreadable=True,
                 io_workers=self._config.io_workers,
                 progress_interval=5000,
                 progress_label="train",
+                adaptive_negatives=self._config.adaptive_negatives,
             )
         )
         if len(train_labels) == 0:
@@ -829,6 +944,7 @@ class TextRegionCNNTrainer:
                 io_workers=self._config.io_workers,
                 progress_interval=5000,
                 progress_label="val",
+                adaptive_negatives=self._config.adaptive_negatives,
             )
         )
 
@@ -841,6 +957,8 @@ class TextRegionCNNTrainer:
             num_workers=self._config.num_workers,
             torch_mod=torch,
             loader_cls=loader_cls,
+            augment=self._config.augment_train,
+            seed=self._config.seed,
         )
         val_loader = (
             self._build_uint8_loader(
@@ -852,6 +970,8 @@ class TextRegionCNNTrainer:
                 num_workers=self._config.num_workers,
                 torch_mod=torch,
                 loader_cls=loader_cls,
+                augment=False,
+                seed=self._config.seed + 1,
             )
             if len(val_labels) > 0
             else None
@@ -860,18 +980,39 @@ class TextRegionCNNTrainer:
         base_model = (
             self._model
             if self._model is not None
-            else TextRegionCNN(input_size=self._config.patch_size)
+            else TextRegionCNN(
+                input_size=self._config.patch_size,
+                dropout=self._config.dropout,
+            )
         )
         base_model.to(device)
         train_model: Any = base_model
         if device.type == "cuda" and torch.cuda.device_count() > 1:
             train_model = nn.DataParallel(base_model)
 
-        criterion = nn.CrossEntropyLoss()
+        class_weights_tensor = self._compute_class_weights_tensor(
+            train_labels=train_labels,
+            device=device,
+            torch_mod=torch,
+        )
+        criterion = nn.CrossEntropyLoss(
+            weight=class_weights_tensor,
+            label_smoothing=self._config.label_smoothing,
+        )
         optimizer = torch.optim.Adam(
             base_model.parameters(),
             lr=self._config.learning_rate,
             weight_decay=self._config.weight_decay,
+        )
+        scheduler = (
+            torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer,
+                mode="min",
+                factor=self._config.lr_scheduler_factor,
+                patience=self._config.lr_scheduler_patience,
+            )
+            if self._config.lr_scheduler_patience > 0
+            else None
         )
 
         out_dir = Path(output_dir)
@@ -882,26 +1023,34 @@ class TextRegionCNNTrainer:
         print(
             f"Starting epoch loop on {device} (gpus={gpu_count}, "
             f"train_batches={len(train_loader)}, "
-            f"num_workers={self._config.num_workers})",
+            f"num_workers={self._config.num_workers}, "
+            f"checkpoint_metric={self._config.checkpoint_metric})",
             flush=True,
         )
 
         history: list[EpochMetrics] = []
         best_val_acc = -1.0
         best_val_loss = float("inf")
+        best_val_f1 = 0.0
+        saved_best_loss = float("inf")
+        saved_best_acc = -1.0
         epochs_without_improvement = 0
         best_epoch = 0
 
         for epoch in range(1, self._config.epochs + 1):
-            train_loss, train_acc = self._run_epoch(
+            current_lr = float(optimizer.param_groups[0]["lr"])
+            train_loss, train_acc, _, _, _ = self._run_epoch(
                 train_model, train_loader, criterion, optimizer, device, torch
             )
             if val_loader is not None:
-                val_loss, val_acc = self._run_epoch(
+                val_loss, val_acc, _, _, val_f1 = self._run_epoch(
                     train_model, val_loader, criterion, None, device, torch
                 )
             else:
-                val_loss, val_acc = train_loss, train_acc
+                val_loss, val_acc, val_f1 = train_loss, train_acc, 0.0
+
+            if scheduler is not None:
+                scheduler.step(val_loss)
 
             history.append(
                 EpochMetrics(
@@ -910,16 +1059,28 @@ class TextRegionCNNTrainer:
                     train_accuracy=train_acc,
                     val_loss=val_loss,
                     val_accuracy=val_acc,
+                    val_f1=val_f1,
+                    learning_rate=current_lr,
                 )
             )
             print(
                 f"Epoch {epoch:02d}/{self._config.epochs:02d} | "
+                f"lr={current_lr:.6f} | "
                 f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} | "
-                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f}",
+                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} val_f1={val_f1:.4f}",
                 flush=True,
             )
-            if val_acc >= best_val_acc:
+
+            should_save = (
+                val_loss < saved_best_loss - 1e-6
+                if self._config.checkpoint_metric == "val_loss"
+                else val_acc >= saved_best_acc
+            )
+            if should_save or epoch == 1:
+                saved_best_loss = min(saved_best_loss, val_loss)
+                saved_best_acc = max(saved_best_acc, val_acc)
                 best_val_acc = val_acc
+                best_val_f1 = val_f1
                 best_epoch = epoch
                 torch.save(
                     {
@@ -927,6 +1088,7 @@ class TextRegionCNNTrainer:
                         "epoch": epoch,
                         "val_accuracy": val_acc,
                         "val_loss": val_loss,
+                        "val_f1": val_f1,
                         "patch_size": list(self._config.patch_size),
                     },
                     weights_path,
@@ -942,6 +1104,12 @@ class TextRegionCNNTrainer:
                     and epochs_without_improvement
                     >= self._config.early_stopping_patience
                 ):
+                    print(
+                        f"[train] Early stopping at epoch {epoch} "
+                        f"(best_val_loss={best_val_loss:.4f}, "
+                        f"best_epoch={best_epoch})",
+                        flush=True,
+                    )
                     break
 
         history_csv_path = save_history_csv(history, out_dir / "history.csv")
@@ -953,7 +1121,110 @@ class TextRegionCNNTrainer:
             history_csv_path=history_csv_path,
             plot_path=plot_path,
             history=history,
+            best_val_loss=saved_best_loss,
+            best_val_f1=best_val_f1,
         )
+
+    def evaluate_patches(
+        self,
+        samples: list[DatasetSample],
+        weights_path: Path,
+        progress_label: str = "test",
+    ) -> PatchEvaluationMetrics:
+        torch, nn, loader_cls = _require_torch()
+        device_name = (
+            "cuda"
+            if self._config.device == "auto" and torch.cuda.is_available()
+            else ("cpu" if self._config.device == "auto" else self._config.device)
+        )
+        device = torch.device(device_name)
+
+        test_images, test_labels = (
+            self._patch_builder.extract_uint8_patches_divide_and_conquer(
+                samples=samples,
+                patch_size=self._config.patch_size,
+                roi_padding_px=self._config.roi_padding_px,
+                negatives_per_image=self._config.negatives_per_image,
+                hard_negatives_per_image=self._config.hard_negatives_per_image,
+                max_negative_iou=self._config.max_negative_iou,
+                max_patches_per_source=self._config.max_patches_per_source,
+                shard_size=self._config.patch_shard_size,
+                seed=self._config.seed + 2,
+                augment_positives=False,
+                skip_unreadable=True,
+                io_workers=self._config.io_workers,
+                progress_interval=5000,
+                progress_label=progress_label,
+                adaptive_negatives=self._config.adaptive_negatives,
+            )
+        )
+        if len(test_labels) == 0:
+            raise ValueError("No evaluation patches extracted from test samples")
+
+        eval_model = (
+            self._model
+            if self._model is not None
+            else TextRegionCNN(
+                input_size=self._config.patch_size,
+                dropout=self._config.dropout,
+            )
+        )
+        checkpoint = torch.load(
+            Path(weights_path), map_location=device, weights_only=True
+        )
+        state_dict = (
+            checkpoint["model_state_dict"]
+            if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint
+            else checkpoint
+        )
+        eval_model.load_state_dict(state_dict)
+        eval_model.to(device)
+        eval_model.eval()
+
+        eval_loader = self._build_uint8_loader(
+            images_u8=test_images,
+            labels=test_labels,
+            batch_size=self._config.batch_size,
+            shuffle=False,
+            device=device,
+            num_workers=self._config.num_workers,
+            torch_mod=torch,
+            loader_cls=loader_cls,
+            augment=False,
+            seed=self._config.seed + 2,
+        )
+        criterion = nn.CrossEntropyLoss()
+        loss, accuracy, precision, recall, f1_score = self._run_epoch(
+            eval_model, eval_loader, criterion, None, device, torch
+        )
+        pos_count = int((test_labels == 1).sum())
+        neg_count = int((test_labels == 0).sum())
+        return PatchEvaluationMetrics(
+            loss=loss,
+            accuracy=accuracy,
+            precision=precision,
+            recall=recall,
+            f1_score=f1_score,
+            total_patches=int(len(test_labels)),
+            positive_patches=pos_count,
+            negative_patches=neg_count,
+        )
+
+    def _compute_class_weights_tensor(
+        self,
+        train_labels: np.ndarray,
+        device: Any,
+        torch_mod: Any,
+    ) -> Any:
+        if not self._config.use_class_weights:
+            return None
+        n_neg = max(1, int((train_labels == 0).sum()))
+        n_pos = max(1, int((train_labels == 1).sum()))
+        total = float(n_neg + n_pos)
+        min_w = 1.0 / self._config.max_class_weight
+        w_neg = min(self._config.max_class_weight, max(min_w, total / (2.0 * n_neg)))
+        w_pos = min(self._config.max_class_weight, max(min_w, total / (2.0 * n_pos)))
+        return torch_mod.tensor([w_neg, w_pos], dtype=torch_mod.float32, device=device)
 
     def _build_uint8_loader(
         self,
@@ -965,11 +1236,19 @@ class TextRegionCNNTrainer:
         num_workers: int,
         torch_mod: Any,
         loader_cls: Any,
+        augment: bool = False,
+        seed: int = 42,
     ) -> Any:
         tensor_x = torch_mod.from_numpy(images_u8)
         tensor_y = torch_mod.from_numpy(labels)
         return loader_cls(
-            Uint8PatchDataset(tensor_x, tensor_y),
+            Uint8PatchDataset(
+                tensor_x,
+                tensor_y,
+                augment=augment,
+                seed=seed,
+                torch_mod=torch_mod,
+            ),
             batch_size=batch_size,
             shuffle=shuffle,
             num_workers=num_workers,
@@ -984,12 +1263,15 @@ class TextRegionCNNTrainer:
         optimizer: Any | None,
         device: Any,
         torch_mod: Any,
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float, float, float, float]:
         is_training = optimizer is not None
         model.train(is_training)
         total_loss = 0.0
         correct = 0
         total = 0
+        tp = 0
+        fp = 0
+        fn = 0
 
         context = torch_mod.enable_grad() if is_training else torch_mod.no_grad()
         with context:
@@ -1008,9 +1290,19 @@ class TextRegionCNNTrainer:
                 total_loss += float(loss.item()) * batch_count
                 preds = torch_mod.argmax(logits, dim=1)
                 correct += int((preds == targets).sum().item())
+                tp += int(((preds == 1) & (targets == 1)).sum().item())
+                fp += int(((preds == 1) & (targets == 0)).sum().item())
+                fn += int(((preds == 0) & (targets == 1)).sum().item())
                 total += batch_count
 
-        return total_loss / total, correct / total
+        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1_score = (
+            2.0 * precision * recall / (precision + recall)
+            if (precision + recall) > 0.0
+            else 0.0
+        )
+        return total_loss / total, correct / total, precision, recall, f1_score
 
 
 def load_dataset_splits_from_config(
@@ -1079,9 +1371,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"Training complete: best_epoch={summary.best_epoch}, "
+        f"best_val_loss={summary.best_val_loss:.4f}, "
         f"best_val_accuracy={summary.best_val_accuracy:.4f}, "
+        f"best_val_f1={summary.best_val_f1:.4f}, "
         f"weights={summary.weights_path}"
     )
+    if test_samples:
+        test_metrics = trainer.evaluate_patches(
+            samples=test_samples,
+            weights_path=summary.weights_path,
+            progress_label="test",
+        )
+        test_metrics_path = output_dir / "test_metrics.json"
+        test_metrics_path.write_text(
+            json.dumps(
+                {
+                    "loss": test_metrics.loss,
+                    "accuracy": test_metrics.accuracy,
+                    "precision": test_metrics.precision,
+                    "recall": test_metrics.recall,
+                    "f1_score": test_metrics.f1_score,
+                    "total_patches": test_metrics.total_patches,
+                    "positive_patches": test_metrics.positive_patches,
+                    "negative_patches": test_metrics.negative_patches,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        print(
+            f"[test] Patches={test_metrics.total_patches} "
+            f"(pos={test_metrics.positive_patches}, "
+            f"neg={test_metrics.negative_patches}) | "
+            f"loss={test_metrics.loss:.4f} acc={test_metrics.accuracy:.4f} "
+            f"precision={test_metrics.precision:.4f} "
+            f"recall={test_metrics.recall:.4f} f1={test_metrics.f1_score:.4f}",
+            flush=True,
+        )
     return 0
 
 

@@ -44,3 +44,34 @@ Enable the shared repository hooks once after cloning/pulling so Git automatical
 ```bash
 git config core.hooksPath .githooks
 ```
+
+## Kaggle Training & Run Commands
+
+1. **Load `.env` once per terminal session** (needed for `KAGGLE_API_TOKEN` when calling `kaggle` CLI directly; or run `kaggle auth login` once permanently):
+
+```powershell
+Get-Content .env | ForEach-Object { if ($_ -match '^\s*([^#=]+?)\s*=\s*(.+?)\s*$') { Set-Item "env:$($matches[1])" ($matches[2].Trim('"').Trim("'")) } }
+```
+
+On macOS/Linux:
+
+```bash
+set -a && source .env && set +a
+```
+
+2. **Kaggle GPU training commands** (make sure any interactive GPU Editor session on Kaggle is stopped first):
+
+```powershell
+kaggle kernels push -p data\kaggle_kernel
+kaggle kernels status tiennguyen2312/xlas-hcm-ute
+kaggle kernels output tiennguyen2312/xlas-hcm-ute -p outputs
+```
+
+3. **Local app, evaluation & training commands**:
+
+```powershell
+python -m src.app.qt_app
+python -m src.evaluation.benchmark
+python -m src.evaluation.ablation
+python -m src.pipeline.train_text_cnn
+```

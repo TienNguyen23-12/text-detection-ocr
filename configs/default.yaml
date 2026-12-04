@@ -48,3 +48,22 @@ dataset:
   drop_empty_annotations: true
   deduplicate: true
   seed: 42
+
+training:
+  epochs: 30
+  batch_size: 32
+  learning_rate: 0.001
+  weight_decay: 0.0005
+  label_smoothing: 0.05
+  dropout: 0.3
+  early_stopping_patience: 5
+  lr_scheduler_patience: 2
+  lr_scheduler_factor: 0.5
+  checkpoint_metric: val_loss
+  use_class_weights: true
+  max_class_weight: 5.0
+  adaptive_negatives: true
+  offline_augment_positives: false
+  negatives_per_image: 6
+  hard_negatives_per_image: 4
+  patch_shard_size: 2000
