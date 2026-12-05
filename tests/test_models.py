@@ -392,7 +392,11 @@ class RecognizerAndClassifierTests(unittest.TestCase):
 
         self.assertEqual(text, "675")
         self.assertAlmostEqual(confidence, 0.91, places=4)
-        self.assertEqual(recorded_configs, ["--oem 3 --psm 6", "--oem 3 --psm 11"])
+        self.assertEqual(len(recorded_configs), 2)
+        self.assertIn("--oem 3 --psm 6", recorded_configs[0])
+        self.assertIn("user_defined_dpi=300", recorded_configs[0])
+        self.assertIn("preserve_interword_spaces=1", recorded_configs[0])
+        self.assertIn("--oem 3 --psm 11", recorded_configs[1])
         self.assertGreaterEqual(recorded_shapes[0][0], 48 + 16)
         self.assertGreaterEqual(recorded_shapes[0][1], 40 + 16)
 
@@ -603,6 +607,57 @@ class DeepCNNModelTests(unittest.TestCase):
                 detector = HybridCNNTextDetector(weights_path="fake.pth")
                 self.assertEqual(detector.name, "hybrid_cnn")
 
+    def test_tesseract_normalizes_polarity_and_cleans_edge_artifacts(self) -> None:
+        recorded_border_medians: list[float] = []
+
+        def _mock_image_to_data(
+            image: np.ndarray, **kwargs: object
+        ) -> dict[str, list[str]]:
+            border_pixels = np.concatenate(
+                [image[0, :], image[-1, :], image[:, 0], image[:, -1]]
+            )
+            recorded_border_medians.append(float(np.median(border_pixels)))
+            return {"text": ["|", "INVOICE", "_"], "conf": ["95", "92", "90"]}
+
+        fake_backend = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            image_to_data=_mock_image_to_data,
+        )
+        recognizer = TesseractTextRecognizer(
+            language="eng",
+            ocr_backend=fake_backend,
+            border_pad_px=6,
+        )
+        dark_banner = np.full((48, 220), 30, dtype=np.uint8)
+        cv2.putText(
+            dark_banner,
+            "INVOICE",
+            (20, 34),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            245,
+            2,
+        )
+        text, confidence = recognizer.recognize(dark_banner)
+        self.assertEqual(text, "INVOICE")
+        self.assertGreater(confidence, 0.9)
+        self.assertGreater(recorded_border_medians[0], 200.0)
+
+        uneven_roi = np.tile(np.linspace(70, 230, 160, dtype=np.uint8), (40, 1))
+        cv2.putText(
+            uneven_roi,
+            "TOTAL",
+            (18, 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            20,
+            2,
+        )
+        adaptive_binary = recognizer._build_adaptive_enhanced_roi(uneven_roi)
+        self.assertEqual(adaptive_binary.shape, uneven_roi.shape)
+        self.assertEqual(adaptive_binary.dtype, np.uint8)
+        self.assertSetEqual(set(np.unique(adaptive_binary).tolist()), {0, 255})
+
     def test_resolve_ocr_language_and_disable_dawg_flag(self) -> None:
         from src.recognition import resolve_ocr_language
 
@@ -610,26 +665,29 @@ class DeepCNNModelTests(unittest.TestCase):
 
         def fake_image_to_data(*args, **kwargs):
             recorded_configs.append(str(kwargs.get("config", "")))
-            return {"text": ["muoi"], "conf": ["91"]}
+            return {"text": ["invoice"], "conf": ["91"]}
 
         eng_only_backend = SimpleNamespace(
             Output=SimpleNamespace(DICT="dict"),
             get_languages=lambda config="": ["eng", "osd"],
             image_to_data=fake_image_to_data,
         )
-        vie_backend = SimpleNamespace(
+        multi_lang_backend = SimpleNamespace(
             Output=SimpleNamespace(DICT="dict"),
-            get_languages=lambda config="": ["eng", "vie", "osd"],
+            get_languages=lambda config="": ["eng", "fra", "osd"],
             image_to_data=fake_image_to_data,
         )
         self.assertEqual(
             resolve_ocr_language("auto", ocr_backend=eng_only_backend), "eng"
         )
         self.assertEqual(
-            resolve_ocr_language("auto", ocr_backend=vie_backend), "vie+eng"
+            resolve_ocr_language("auto", ocr_backend=multi_lang_backend), "eng"
         )
         self.assertEqual(
-            resolve_ocr_language("vie+eng", ocr_backend=eng_only_backend), "eng"
+            resolve_ocr_language("eng", ocr_backend=eng_only_backend), "eng"
+        )
+        self.assertEqual(
+            resolve_ocr_language("vie+eng", ocr_backend=multi_lang_backend), "eng"
         )
 
         recognizer = TesseractTextRecognizer(
@@ -638,11 +696,13 @@ class DeepCNNModelTests(unittest.TestCase):
             disable_dawg=True,
         )
         text, conf = recognizer.recognize(np.full((32, 64), 200, dtype=np.uint8))
-        self.assertEqual(text, "muoi")
+        self.assertEqual(text, "invoice")
         self.assertGreater(conf, 0.8)
         self.assertTrue(
             any(
-                "load_system_dawg=0" in cfg and "load_freq_dawg=0" in cfg
+                "load_system_dawg=0" in cfg
+                and "load_freq_dawg=0" in cfg
+                and "user_defined_dpi=300" in cfg
                 for cfg in recorded_configs
             )
         )

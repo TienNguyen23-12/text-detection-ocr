@@ -293,7 +293,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cnn-weights", type=Path, default=Path("outputs/best_text_cnn.pth")
     )
     parser.add_argument("--tesseract-cmd", type=str, default=None)
-    parser.add_argument("--language", type=str, default="auto")
+    parser.add_argument("--language", type=str, default="eng")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/ablation"))
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
