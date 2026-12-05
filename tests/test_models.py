@@ -7,6 +7,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from src.core.interfaces import BaseTextDetector
 from src.core.models import BoundingBox
 from src.detection import (
     ClassicalMorphologyTextDetector,
@@ -295,6 +296,230 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         self.assertTrue(any(box.x_min < 60 and box.y_min < 70 for box in boxes))
         self.assertTrue(any(box.x_min > 220 and box.y_min < 70 for box in boxes))
         self.assertTrue(any(box.y_min > 140 for box in boxes))
+
+    def test_blackhat_sobel_handles_dark_margins_faint_text_and_line_splitting(
+        self,
+    ) -> None:
+        receipt = np.full((360, 480, 3), 210, dtype=np.uint8)
+        receipt[:, :28] = 35
+        receipt[:, -28:] = 35
+        cv2.line(receipt, (3, 18), (3, 210), (15, 15, 15), 4)
+        cv2.putText(
+            receipt,
+            "COOP",
+            (130, 62),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.4,
+            (20, 20, 20),
+            4,
+        )
+        cv2.putText(
+            receipt,
+            "Duong ven Kenh Nhieu Loc",
+            (60, 145),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (172, 172, 172),
+            1,
+        )
+        cv2.putText(
+            receipt,
+            "Quay: 14 Ngay: 1/08/2016",
+            (60, 232),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (55, 55, 55),
+            2,
+        )
+        cv2.putText(
+            receipt,
+            "Nhan vien: THI DOAN",
+            (60, 254),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (55, 55, 55),
+            2,
+        )
+        cv2.line(receipt, (200, 233), (200, 240), (95, 95, 95), 2)
+
+        detector = ClassicalMorphologyTextDetector(
+            edge_method="blackhat_sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            min_width=5,
+            min_height=8,
+            min_area=45,
+            max_area_ratio=0.35,
+            min_aspect_ratio=0.18,
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
+        boxes = detector.detect(receipt)
+        self.assertTrue(
+            any(120 <= box.y_min <= 155 and box.x_min >= 40 for box in boxes)
+        )
+        bottom_boxes = [box for box in boxes if box.y_min >= 205]
+        self.assertGreaterEqual(len(bottom_boxes), 2)
+        self.assertTrue(all(box.height < 36 for box in bottom_boxes))
+        self.assertFalse(any(box.x_min <= 2 and box.height > 40 for box in boxes))
+
+    def test_blackhat_sobel_resists_paper_grain_noise_on_faint_receipt(
+        self,
+    ) -> None:
+        receipt = np.full((600, 640, 3), 185, dtype=np.uint8)
+        receipt[:, :70] = 40
+        receipt[:, -70:] = 40
+        cv2.putText(
+            receipt,
+            "co.op mart",
+            (160, 95),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.4,
+            (45, 45, 45),
+            4,
+        )
+        for idx, line in enumerate(
+            (
+                "Duong ven Kenh Nhieu Loc P.12 Q.3",
+                "Hotline: 1900555568",
+                "Email: chamsockhachhang@coopmart.vn",
+            )
+        ):
+            cv2.putText(
+                receipt,
+                line,
+                (110, 210 + idx * 32),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.52,
+                (158, 158, 158),
+                1,
+            )
+        cv2.putText(
+            receipt,
+            "Quay: 14",
+            (110, 380),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (70, 70, 70),
+            2,
+        )
+        cv2.putText(
+            receipt,
+            "Nhan vien: THI DOAN",
+            (110, 408),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (70, 70, 70),
+            2,
+        )
+        rng = np.random.default_rng(7)
+        noise = rng.normal(0.0, 4.0, receipt.shape).astype(np.float32)
+        noisy_receipt = np.clip(
+            cv2.GaussianBlur(receipt, (3, 3), 0.85).astype(np.float32) + noise,
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+
+        from src.preprocessing import ClaheContrastPreprocessor
+
+        clahe_receipt = ClaheContrastPreprocessor(clip_limit=1.5).process(noisy_receipt)
+        detector = ClassicalMorphologyTextDetector(
+            edge_method="blackhat_sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            min_width=5,
+            min_height=8,
+            min_area=45,
+            max_area_ratio=0.35,
+            min_aspect_ratio=0.18,
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
+        boxes = detector.detect(clahe_receipt)
+        mid_boxes = [box for box in boxes if 185 <= box.y_min <= 290]
+        bottom_boxes = [box for box in boxes if 355 <= box.y_min <= 425]
+        self.assertGreaterEqual(len(mid_boxes), 3)
+        self.assertGreaterEqual(len(bottom_boxes), 2)
+        self.assertTrue(all(box.height < 36 for box in mid_boxes + bottom_boxes))
+
+    def test_classical_nms_suppresses_nested_and_overlapping_same_line_boxes(
+        self,
+    ) -> None:
+        detector = ClassicalMorphologyTextDetector()
+        candidates = [
+            BoundingBox(x_min=575, y_min=298, x_max=858, y_max=328, confidence=0.70),
+            BoundingBox(x_min=725, y_min=299, x_max=813, y_max=331, confidence=0.85),
+            BoundingBox(x_min=240, y_min=381, x_max=1011, y_max=406, confidence=0.65),
+            BoundingBox(x_min=177, y_min=380, x_max=555, y_max=405, confidence=0.80),
+            BoundingBox(x_min=123, y_min=459, x_max=1050, y_max=498, confidence=0.72),
+            BoundingBox(x_min=441, y_min=473, x_max=471, y_max=483, confidence=0.88),
+            BoundingBox(x_min=201, y_min=507, x_max=1046, y_max=541, confidence=0.75),
+            BoundingBox(x_min=449, y_min=505, x_max=468, y_max=514, confidence=0.82),
+            BoundingBox(x_min=120, y_min=545, x_max=275, y_max=579, confidence=0.80),
+            BoundingBox(x_min=205, y_min=547, x_max=980, y_max=581, confidence=0.76),
+        ]
+        filtered = detector._apply_nms(candidates)
+        self.assertEqual(len(filtered), 5)
+        self.assertTrue(any(box.x_min == 575 and box.x_max == 858 for box in filtered))
+        self.assertTrue(any(box.x_min == 177 and box.x_max == 1011 for box in filtered))
+        self.assertTrue(any(box.x_min == 123 and box.x_max == 1050 for box in filtered))
+        self.assertTrue(any(box.x_min == 201 and box.x_max == 1046 for box in filtered))
+        self.assertTrue(any(box.x_min == 120 and box.x_max == 980 for box in filtered))
+
+    def test_classical_splits_narrow_second_line_and_drops_tiny_dash_fragments(
+        self,
+    ) -> None:
+        receipt = np.full((620, 560, 3), 210, dtype=np.uint8)
+        for row_idx in range(8):
+            cv2.putText(
+                receipt,
+                f"ITEM {row_idx} 112,600.00",
+                (40, 48 + row_idx * 48),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.95,
+                (40, 40, 40),
+                2,
+            )
+        cv2.putText(
+            receipt,
+            "1/08/2016",
+            (220, 442),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.95,
+            (40, 40, 40),
+            2,
+        )
+        cv2.putText(
+            receipt,
+            "So",
+            (315, 476),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.85,
+            (40, 40, 40),
+            2,
+        )
+        cv2.line(receipt, (335, 444), (335, 452), (80, 80, 80), 2)
+        for dash_x in range(60, 140, 14):
+            cv2.line(receipt, (dash_x, 535), (dash_x + 8, 535), (60, 60, 60), 2)
+        cv2.rectangle(receipt, (240, 530), (252, 540), (60, 60, 60), -1)
+
+        detector = ClassicalMorphologyTextDetector(
+            edge_method="blackhat_sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            min_width=5,
+            min_height=8,
+            min_area=45,
+            max_area_ratio=0.35,
+            min_aspect_ratio=0.18,
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+        )
+        boxes = detector.detect(receipt)
+        date_and_so = [box for box in boxes if 410 <= box.y_min <= 490]
+        self.assertGreaterEqual(len(date_and_so), 2)
+        self.assertTrue(all(box.height < 42 for box in date_and_so))
+        self.assertFalse(any(520 <= box.y_min <= 550 for box in boxes))
 
     def test_east_detector_decodes_mock_outputs_and_scales_boxes(self) -> None:
         scores = np.zeros((1, 1, 80, 80), dtype=np.float32)
@@ -706,6 +931,128 @@ class DeepCNNModelTests(unittest.TestCase):
                 for cfg in recorded_configs
             )
         )
+
+    def test_tesseract_early_accepts_multichar_alnum_at_moderate_confidence(
+        self,
+    ) -> None:
+        calls = 0
+
+        def _mock_image_to_data(
+            *args: object, **kwargs: object
+        ) -> dict[str, list[str]]:
+            nonlocal calls
+            calls += 1
+            return {"text": ["Hotline:", "1900555568"], "conf": ["82", "80"]}
+
+        fake_backend = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            image_to_data=_mock_image_to_data,
+        )
+        recognizer = TesseractTextRecognizer(language="eng", ocr_backend=fake_backend)
+        text, conf = recognizer.recognize(np.full((30, 220), 220, dtype=np.uint8))
+        self.assertEqual(text, "Hotline: 1900555568")
+        self.assertAlmostEqual(conf, 0.81, places=4)
+        self.assertEqual(calls, 1)
+
+    def test_hybrid_cnn_uses_sliding_windows_for_wide_line_boxes(self) -> None:
+        import torch
+
+        class _RecordingModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.batch_sizes: list[int] = []
+
+            def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+                self.batch_sizes.append(int(inputs.shape[0]))
+                logits = torch.zeros((inputs.shape[0], 2), dtype=torch.float32)
+                logits[:, 1] = 2.0
+                return logits
+
+        class _WideProposalDetector(BaseTextDetector):
+            @property
+            def name(self) -> str:
+                return "wide_stub"
+
+            def detect(self, image: np.ndarray) -> list[BoundingBox]:
+                return [
+                    BoundingBox(x_min=10, y_min=20, x_max=410, y_max=48, confidence=0.8)
+                ]
+
+        model = _RecordingModel()
+        detector = HybridCNNTextDetector(
+            proposal_detector=_WideProposalDetector(),
+            model=model,
+            confidence_threshold=0.5,
+        )
+        boxes = detector.detect(np.full((80, 440, 3), 240, dtype=np.uint8))
+        self.assertEqual(len(boxes), 1)
+        self.assertGreater(model.batch_sizes[0], 1)
+
+    def test_tesseract_postprocesses_numeric_and_domain_artifacts_and_bridges_dots(
+        self,
+    ) -> None:
+        recognizer = TesseractTextRecognizer(
+            language="eng",
+            ocr_backend=SimpleNamespace(
+                Output=SimpleNamespace(DICT="dict"),
+                image_to_data=lambda *args, **kwargs: {
+                    "text": ["123,", "100.00"],
+                    "conf": ["91", "90"],
+                },
+            ),
+        )
+        self.assertEqual(recognizer._postprocess_ocr_text("123, 100.00"), "123,100.00")
+        self.assertEqual(recognizer._postprocess_ocr_text("8, 700, 00"), "8,700.00")
+        self.assertEqual(recognizer._postprocess_ocr_text("VATOOX"), "VAT00%")
+        self.assertEqual(recognizer._postprocess_ocr_text("VATIO%"), "VAT10%")
+        self.assertEqual(
+            recognizer._postprocess_ocr_text("www. co-opmart .com. vn"),
+            "www.co-opmart.com.vn",
+        )
+        self.assertEqual(
+            recognizer._postprocess_ocr_text("The Ngan Hang"), "The Ngan Hang"
+        )
+
+        dotted = np.full((24, 60), 255, dtype=np.uint8)
+        dotted[10:12, 10:12] = 20
+        dotted[10:12, 13:15] = 20
+        bridged = recognizer._build_dot_bridged_roi(dotted)
+        self.assertEqual(bridged.dtype, np.uint8)
+        self.assertSetEqual(set(np.unique(bridged).tolist()), {0, 255})
+        self.assertEqual(int(bridged[bridged.shape[0] // 2, 0]), 255)
+
+    def test_tesseract_tessdata_dir_resolution_and_override(self) -> None:
+        import tempfile
+
+        from src.recognition.tesseract_ocr import resolve_default_tessdata_dir
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            self.assertIsNone(
+                resolve_default_tessdata_dir(
+                    "eng", candidates=(root / "missing_tessdata",)
+                )
+            )
+            tess_dir = root / "tessdata"
+            tess_dir.mkdir()
+            (tess_dir / "eng.traineddata").write_bytes(b"stub")
+            found = resolve_default_tessdata_dir(
+                "eng", candidates=(root / "other", tess_dir)
+            )
+            self.assertEqual(found, tess_dir)
+
+            rec = TesseractTextRecognizer(
+                language="eng",
+                tessdata_dir=tess_dir,
+                ocr_backend=SimpleNamespace(
+                    Output=SimpleNamespace(DICT="dict"),
+                    image_to_data=lambda *args, **kwargs: {
+                        "text": ["OK"],
+                        "conf": ["95"],
+                    },
+                ),
+            )
+            self.assertEqual(rec.tessdata_dir, tess_dir.resolve())
 
 
 if __name__ == "__main__":

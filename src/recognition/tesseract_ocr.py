@@ -1,4 +1,7 @@
 import importlib
+import os
+import re
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -6,6 +9,22 @@ import numpy as np
 
 from src.core.image_utils import ensure_uint8, to_grayscale
 from src.core.interfaces import BaseTextRecognizer
+
+DEFAULT_TESSDATA_DIRS: tuple[Path, ...] = (
+    Path("data/models/tessdata"),
+    Path("outputs/tessdata"),
+)
+
+
+def resolve_default_tessdata_dir(
+    language: str = "eng",
+    candidates: tuple[Path, ...] = DEFAULT_TESSDATA_DIRS,
+) -> Path | None:
+    lang = language.strip().lower() or "eng"
+    for candidate in candidates:
+        if (candidate / f"{lang}.traineddata").is_file():
+            return candidate
+    return None
 
 
 def _load_pytesseract() -> Any:
@@ -51,13 +70,14 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         tesseract_cmd: str | None = None,
         ocr_backend: Any | None = None,
         adaptive_psm: bool = True,
-        min_ocr_height: int = 72,
+        min_ocr_height: int = 56,
         border_pad_px: int = 14,
         early_accept_confidence: float = 0.86,
         disable_dictionary: bool = False,
         disable_dawg: bool = False,
         user_defined_dpi: int = 300,
         preserve_interword_spaces: bool = True,
+        tessdata_dir: str | Path | None = None,
     ) -> None:
         if not language.strip():
             raise ValueError("language must be a non-empty string")
@@ -91,10 +111,26 @@ class TesseractTextRecognizer(BaseTextRecognizer):
         self._disable_dictionary = disable_dictionary or disable_dawg
         self._user_defined_dpi = user_defined_dpi
         self._preserve_interword_spaces = preserve_interword_spaces
+        if tessdata_dir is not None:
+            resolved_tessdata = Path(tessdata_dir).resolve()
+            if not resolved_tessdata.is_dir():
+                raise FileNotFoundError(f"Tessdata directory not found: {tessdata_dir}")
+            self._tessdata_dir: Path | None = resolved_tessdata
+        elif ocr_backend is None:
+            found_tessdata = resolve_default_tessdata_dir(self._language)
+            self._tessdata_dir = (
+                found_tessdata.resolve() if found_tessdata is not None else None
+            )
+        else:
+            self._tessdata_dir = None
 
     @property
     def name(self) -> str:
         return f"tesseract_{self._language}"
+
+    @property
+    def tessdata_dir(self) -> Path | None:
+        return self._tessdata_dir
 
     def recognize(self, roi_image: np.ndarray) -> tuple[str, float]:
         raw_gray = to_grayscale(roi_image)
@@ -182,15 +218,37 @@ class TesseractTextRecognizer(BaseTextRecognizer):
                     if self._should_early_accept(text, confidence):
                         return (text, confidence)
 
+                if not best_text or best_confidence < 0.72:
+                    dot_bridged = self._build_dot_bridged_roi(raw_gray)
+                    prepared_bridged = self._prepare_ocr_roi(dot_bridged, pad_value=255)
+                    text, confidence = self._run_tesseract_psm(
+                        prepared=prepared_bridged,
+                        backend=backend,
+                        psm=self._psm,
+                        disable_dictionary=True,
+                    )
+                    if self._is_better_candidate(
+                        text, confidence, best_text, best_confidence
+                    ):
+                        best_text, best_confidence = text, confidence
+                    if self._should_early_accept(text, confidence):
+                        return (text, confidence)
+
         return (best_text, best_confidence)
 
     def _should_early_accept(self, text: str, confidence: float) -> bool:
         if not text:
             return False
-        if not any(ch.isalnum() for ch in text):
+        non_space = [ch for ch in text if not ch.isspace()]
+        if not non_space:
             return False
-        if len(text) == 1:
+        alnum_count = sum(1 for ch in non_space if ch.isalnum())
+        if alnum_count == 0:
+            return False
+        if len(non_space) == 1:
             return confidence >= max(self._early_accept_confidence, 0.94)
+        if len(non_space) >= 4 and (alnum_count / float(len(non_space))) >= 0.5:
+            return confidence >= min(self._early_accept_confidence, 0.78)
         return confidence >= self._early_accept_confidence
 
     def _score_candidate(self, text: str, confidence: float) -> float:
@@ -267,6 +325,24 @@ class TesseractTextRecognizer(BaseTextRecognizer):
             stretched_u8, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
         )
         return self._trim_edge_bars(ensure_uint8(binary))
+
+    def _build_dot_bridged_roi(self, gray: np.ndarray) -> np.ndarray:
+        stretched_u8 = self._build_stretched_gray_roi(gray)
+        height, width = stretched_u8.shape[:2]
+        target_height = self._min_ocr_height if self._min_ocr_height > 0 else 56
+        if height < target_height:
+            scale = min(3.0, target_height / float(max(1, height)))
+            upscaled = cv2.resize(
+                stretched_u8,
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        else:
+            upscaled = stretched_u8
+        _, binary = cv2.threshold(upscaled, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+        bridged = cv2.erode(binary, kernel, borderType=cv2.BORDER_REPLICATE)
+        return self._trim_edge_bars(ensure_uint8(bridged))
 
     def _build_adaptive_enhanced_roi(self, gray: np.ndarray) -> np.ndarray:
         stretched_u8 = self._build_stretched_gray_roi(gray)
@@ -406,9 +482,46 @@ class TesseractTextRecognizer(BaseTextRecognizer):
             return ("", 0.0)
 
         mean_confidence = float(np.clip(np.mean(confidences) / 100.0, 0.0, 1.0))
-        return (" ".join(words), mean_confidence)
+        return (self._postprocess_ocr_text(" ".join(words)), mean_confidence)
+
+    def _postprocess_ocr_text(self, text: str) -> str:
+        cleaned = re.sub(r"(?<=\d),\s+(?=\d{2,3}\b)", ",", text)
+        cleaned = re.sub(r"(?<=\d)\.\s+(?=\d{2,3}\b)", ".", cleaned)
+        cleaned = re.sub(r"(?<=\d,\d{3}),(?=\d{2}\b)", ".", cleaned)
+        cleaned = re.sub(
+            r"\bVAT([O0oI1l]{1,2})[%X]",
+            lambda match: (
+                "VAT"
+                + match.group(1)
+                .replace("O", "0")
+                .replace("o", "0")
+                .replace("I", "1")
+                .replace("l", "1")
+                + "%"
+            ),
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"(?<=\d)[Oo](?=[\d%.,])", "0", cleaned)
+        cleaned = re.sub(r"(?<=[\d.,])[Oo](?=[\d%])", "0", cleaned)
+        cleaned = re.sub(
+            r"\b(www)\.\s+(?=[a-z0-9-])", r"\1.", cleaned, flags=re.IGNORECASE
+        )
+        cleaned = re.sub(
+            r"(?<=[a-z0-9-])(?:\s+\.\s*|\s*\.\s+)(?=(?:com|vn|net|org|edu)\b)",
+            ".",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if cleaned.startswith("‘") and "’" not in cleaned:
+            cleaned = cleaned.lstrip("‘").strip()
+        return cleaned
 
     def _resolve_backend(self) -> Any:
+        if self._ocr_backend is None:
+            os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+            if self._tessdata_dir is not None:
+                os.environ["TESSDATA_PREFIX"] = str(self._tessdata_dir)
         backend = (
             self._ocr_backend if self._ocr_backend is not None else _load_pytesseract()
         )
