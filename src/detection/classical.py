@@ -87,7 +87,29 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             return []
 
         filtered = self._apply_nms(candidates)
+        if self._suppress_border_lines:
+            filtered = self._filter_tiny_fragments(filtered)
         return sort_boxes_reading_order(filtered)
+
+    def _filter_tiny_fragments(self, boxes: list[BoundingBox]) -> list[BoundingBox]:
+        if len(boxes) < 8:
+            return boxes
+        heights = sorted(box.height for box in boxes)
+        median_h = float(heights[len(heights) // 2])
+        if median_h < 16.0:
+            return boxes
+        min_full_h = 0.48 * median_h
+        min_narrow_h = 0.60 * median_h
+        min_narrow_w = 1.2 * median_h
+        kept = [
+            box
+            for box in boxes
+            if not (
+                box.height < min_full_h
+                or (box.height < min_narrow_h and box.width < min_narrow_w)
+            )
+        ]
+        return kept if kept else boxes
 
     def _extract_edge_mask(self, gray: np.ndarray) -> np.ndarray:
         if self._edge_method == "canny":
@@ -98,15 +120,28 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             return self._extract_sobel_stretched_mask(gray)
 
         if self._edge_method == "blackhat_sobel":
-            sobel_mask = self._extract_sobel_stretched_mask(gray)
+            smoothed = cv2.GaussianBlur(
+                gray,
+                (3, 3),
+                sigmaX=0.75,
+                sigmaY=0.75,
+                borderType=cv2.BORDER_REFLECT,
+            )
+            sobel_mask = self._extract_sobel_stretched_mask(smoothed, min_raw_grad=20.0)
             hat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 17))
             black_tophat = cv2.morphologyEx(
-                gray,
+                smoothed,
                 cv2.MORPH_BLACKHAT,
                 hat_kernel,
                 borderType=cv2.BORDER_REPLICATE,
             )
-            black_mask = self._threshold_hat_response(black_tophat, min_threshold=24.0)
+            global_black_mask = self._threshold_hat_response(
+                black_tophat, min_threshold=22.0
+            )
+            local_black_mask = self._threshold_hat_local(
+                black_tophat, min_signal=16.0, offset_c=-14.0
+            )
+            black_mask = cv2.bitwise_or(global_black_mask, local_black_mask)
             return ensure_uint8(cv2.bitwise_or(sobel_mask, black_mask))
 
         sobel_mask = self._extract_sobel_mask(gray)
@@ -153,6 +188,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         gray: np.ndarray,
         percentile: float = 99.0,
         min_threshold: float = 35.0,
+        min_raw_grad: float = 0.0,
     ) -> np.ndarray:
         grad_x = cv2.Sobel(
             to_float32(gray),
@@ -172,6 +208,9 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         )
         effective_threshold = max(float(otsu_threshold), min_threshold)
         _, binary = cv2.threshold(scaled, effective_threshold, 255, cv2.THRESH_BINARY)
+        if min_raw_grad > 0.0:
+            raw_floor = (abs_grad >= min_raw_grad).astype(np.uint8) * 255
+            binary = cv2.bitwise_and(ensure_uint8(binary), raw_floor)
         return ensure_uint8(binary)
 
     def _threshold_hat_response(
@@ -187,6 +226,28 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         effective_threshold = max(float(otsu_threshold), min_threshold)
         _, binary = cv2.threshold(response, effective_threshold, 255, cv2.THRESH_BINARY)
         return ensure_uint8(binary)
+
+    def _threshold_hat_local(
+        self,
+        response: np.ndarray,
+        min_signal: float = 16.0,
+        block_size: int = 31,
+        offset_c: float = -8.0,
+    ) -> np.ndarray:
+        if float(np.max(response)) < min_signal:
+            return np.zeros_like(response, dtype=np.uint8)
+        adaptive = cv2.adaptiveThreshold(
+            response,
+            255,
+            cv2.ADAPTIVE_THRESH_MEAN_C,
+            cv2.THRESH_BINARY,
+            block_size,
+            offset_c,
+        )
+        signal_floor = (response.astype(np.float32) >= min_signal).astype(
+            np.uint8
+        ) * 255
+        return ensure_uint8(cv2.bitwise_and(adaptive, signal_floor))
 
     def _apply_morphology(self, edge_mask: np.ndarray) -> np.ndarray:
         close_kernel = cv2.getStructuringElement(
@@ -287,6 +348,29 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
                 continue
             if not self._min_aspect_ratio <= aspect_ratio <= self._max_aspect_ratio:
                 continue
+            if self._suppress_border_lines:
+                touches_side_edge = x <= 2 or (x + box_w) >= (width - 2)
+                if (
+                    touches_side_edge
+                    and aspect_ratio < 0.45
+                    and box_h >= max(40, height // 18)
+                ):
+                    continue
+                if box_h >= max(34, self._min_height * 3) and box_w >= max(
+                    32, self._min_width * 2
+                ):
+                    split_boxes = self._split_vertically_merged_box(
+                        x=x,
+                        y=y,
+                        box_w=box_w,
+                        box_h=box_h,
+                        edge_mask=edge_mask,
+                        image_width=width,
+                        max_area=max_area,
+                    )
+                    if split_boxes is not None:
+                        boxes.extend(split_boxes)
+                        continue
 
             roi_edges = edge_mask[y : y + box_h, x : x + box_w]
             edge_density = float(np.count_nonzero(roi_edges)) / float(area)
@@ -302,15 +386,272 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             )
         return boxes
 
+    def _split_vertically_merged_box(
+        self,
+        x: int,
+        y: int,
+        box_w: int,
+        box_h: int,
+        edge_mask: np.ndarray,
+        image_width: int,
+        max_area: float,
+    ) -> list[BoundingBox] | None:
+        roi_edges = edge_mask[y : y + box_h, x : x + box_w]
+        col_spans = self._find_column_spans(roi_edges, box_w, box_h)
+        split_boxes: list[BoundingBox] = []
+        for col_start, col_end in col_spans:
+            sub_edges = roi_edges[:, col_start:col_end]
+            row_boxes = self._split_region_by_rows(
+                offset_x=x + col_start,
+                offset_y=y,
+                region_edges=sub_edges,
+                full_edge_mask=edge_mask,
+                image_width=image_width,
+                max_area=max_area,
+            )
+            if row_boxes is not None:
+                split_boxes.extend(row_boxes)
+                continue
+            single_box = self._tighten_region_box(
+                offset_x=x + col_start,
+                offset_y=y,
+                region_edges=sub_edges,
+                full_edge_mask=edge_mask,
+                image_width=image_width,
+                max_area=max_area,
+            )
+            if single_box is not None:
+                split_boxes.append(single_box)
+
+        if len(split_boxes) < 2:
+            return None
+        return split_boxes
+
+    def _find_column_spans(
+        self,
+        roi_edges: np.ndarray,
+        box_w: int,
+        box_h: int,
+    ) -> list[tuple[int, int]]:
+        if box_w < 80 or box_h < 36:
+            return [(0, box_w)]
+        col_counts = np.count_nonzero(roi_edges, axis=0).astype(np.float32)
+        col_peak = float(np.max(col_counts))
+        if col_peak < 3.0:
+            return [(0, box_w)]
+        col_threshold = max(1.0, col_peak * 0.06)
+        min_col_gap = max(12, box_h // 3)
+        spans = self._extract_active_spans(col_counts, col_threshold, min_col_gap)
+        valid = [(s, e) for s, e in spans if (e - s) >= self._min_width]
+        return valid if len(valid) >= 2 else [(0, box_w)]
+
+    def _split_region_by_rows(
+        self,
+        offset_x: int,
+        offset_y: int,
+        region_edges: np.ndarray,
+        full_edge_mask: np.ndarray,
+        image_width: int,
+        max_area: float,
+    ) -> list[BoundingBox] | None:
+        region_h, _ = region_edges.shape
+        row_counts = np.count_nonzero(region_edges, axis=1).astype(np.float32)
+        peak = float(np.max(row_counts))
+        if peak < 3.0:
+            return None
+        min_row = float(np.percentile(row_counts, 10.0))
+        active_threshold = max(
+            1.0, min(peak * 0.34, min_row + (0.28 * max(0.0, peak - min_row)))
+        )
+        min_gap_rows = max(2, region_h // 40)
+        merged_spans = self._extract_active_spans(
+            row_counts, active_threshold, min_gap_rows
+        )
+        if len(merged_spans) < 2:
+            return None
+
+        sub_boxes: list[BoundingBox] = []
+        min_band_peak = max(3.0, min(peak * 0.15, float(self._min_width)))
+        for band_start, band_end in merged_spans:
+            band_h = band_end - band_start
+            if band_h < self._min_height:
+                continue
+            if float(np.max(row_counts[band_start:band_end])) < min_band_peak:
+                continue
+            box = self._tighten_region_box(
+                offset_x=offset_x,
+                offset_y=offset_y + band_start,
+                region_edges=region_edges[band_start:band_end, :],
+                full_edge_mask=full_edge_mask,
+                image_width=image_width,
+                max_area=max_area,
+            )
+            if box is not None:
+                sub_boxes.append(box)
+
+        return sub_boxes if len(sub_boxes) >= 2 else None
+
+    def _extract_active_spans(
+        self,
+        profile: np.ndarray,
+        threshold: float,
+        min_gap: int,
+    ) -> list[tuple[int, int]]:
+        raw_spans: list[tuple[int, int]] = []
+        in_span = False
+        span_start = 0
+        for idx, count in enumerate(profile):
+            if count > threshold:
+                if not in_span:
+                    span_start = idx
+                    in_span = True
+            elif in_span:
+                raw_spans.append((span_start, idx))
+                in_span = False
+        if in_span:
+            raw_spans.append((span_start, len(profile)))
+        if len(raw_spans) <= 1:
+            return raw_spans
+        merged: list[tuple[int, int]] = [raw_spans[0]]
+        for next_start, next_end in raw_spans[1:]:
+            prev_start, prev_end = merged[-1]
+            if (next_start - prev_end) < min_gap:
+                merged[-1] = (prev_start, next_end)
+            else:
+                merged.append((next_start, next_end))
+        return merged
+
+    def _tighten_region_box(
+        self,
+        offset_x: int,
+        offset_y: int,
+        region_edges: np.ndarray,
+        full_edge_mask: np.ndarray,
+        image_width: int,
+        max_area: float,
+    ) -> BoundingBox | None:
+        active_rows = np.flatnonzero(np.any(region_edges > 0, axis=1))
+        active_cols = np.flatnonzero(np.any(region_edges > 0, axis=0))
+        if active_rows.size == 0 or active_cols.size == 0:
+            return None
+        sub_y1 = offset_y + int(active_rows[0])
+        sub_y2 = offset_y + int(active_rows[-1]) + 1
+        sub_x1 = offset_x + int(active_cols[0])
+        sub_x2 = min(image_width, offset_x + int(active_cols[-1]) + 1)
+        sub_w = sub_x2 - sub_x1
+        sub_h = sub_y2 - sub_y1
+        sub_area = sub_w * sub_h
+        sub_aspect = sub_w / float(max(1, sub_h))
+        if sub_w < self._min_width or sub_h < self._min_height:
+            return None
+        if sub_area < self._min_area or float(sub_area) > max_area:
+            return None
+        if not self._min_aspect_ratio <= sub_aspect <= self._max_aspect_ratio:
+            return None
+        sub_edges = full_edge_mask[sub_y1:sub_y2, sub_x1:sub_x2]
+        edge_density = float(np.count_nonzero(sub_edges)) / float(sub_area)
+        confidence = float(np.clip(edge_density * 3.0, 0.1, 1.0))
+        return BoundingBox(
+            x_min=sub_x1,
+            y_min=sub_y1,
+            x_max=sub_x2,
+            y_max=sub_y2,
+            confidence=confidence,
+        )
+
     def _apply_nms(self, candidates: list[BoundingBox]) -> list[BoundingBox]:
         if len(candidates) <= 1:
             return candidates
 
-        rects = [[box.x_min, box.y_min, box.width, box.height] for box in candidates]
-        scores = [box.confidence for box in candidates]
+        merged = self._merge_same_line_overlapping_boxes(candidates)
+        if len(merged) <= 1:
+            return merged
+
+        rects = [[box.x_min, box.y_min, box.width, box.height] for box in merged]
+        scores = [box.confidence for box in merged]
         indices = cv2.dnn.NMSBoxes(rects, scores, 0.0, self._nms_threshold)
         if len(indices) == 0:
             return []
 
         flat_indices = [int(idx) for idx in np.asarray(indices).reshape(-1)]
-        return [candidates[idx] for idx in flat_indices]
+        return [merged[idx] for idx in flat_indices]
+
+    def _merge_same_line_overlapping_boxes(
+        self,
+        candidates: list[BoundingBox],
+        containment_threshold: float = 0.45,
+        vertical_overlap_threshold: float = 0.5,
+        max_height_ratio: float = 1.8,
+    ) -> list[BoundingBox]:
+        current = sorted(
+            candidates,
+            key=lambda box: (box.area, box.confidence),
+            reverse=True,
+        )
+        changed = True
+        while changed and len(current) > 1:
+            changed = False
+            next_boxes: list[BoundingBox] = []
+            for box in current:
+                merged_idx = self._find_merge_target(
+                    box=box,
+                    pool=next_boxes,
+                    containment_threshold=containment_threshold,
+                    vertical_overlap_threshold=vertical_overlap_threshold,
+                    max_height_ratio=max_height_ratio,
+                )
+                if merged_idx is None:
+                    next_boxes.append(box)
+                    continue
+                target = next_boxes[merged_idx]
+                next_boxes[merged_idx] = BoundingBox(
+                    x_min=min(target.x_min, box.x_min),
+                    y_min=min(target.y_min, box.y_min),
+                    x_max=max(target.x_max, box.x_max),
+                    y_max=max(target.y_max, box.y_max),
+                    confidence=max(target.confidence, box.confidence),
+                )
+                changed = True
+            current = sorted(
+                next_boxes,
+                key=lambda box: (box.area, box.confidence),
+                reverse=True,
+            )
+        return current
+
+    def _find_merge_target(
+        self,
+        box: BoundingBox,
+        pool: list[BoundingBox],
+        containment_threshold: float,
+        vertical_overlap_threshold: float,
+        max_height_ratio: float,
+    ) -> int | None:
+        for idx, target in enumerate(pool):
+            inter_x = max(
+                0, min(box.x_max, target.x_max) - max(box.x_min, target.x_min)
+            )
+            if inter_x <= 0:
+                continue
+            inter_y = max(
+                0, min(box.y_max, target.y_max) - max(box.y_min, target.y_min)
+            )
+            if inter_y <= 0:
+                continue
+            min_h = max(1, min(box.height, target.height))
+            max_h = max(box.height, target.height)
+            min_w = max(1, min(box.width, target.width))
+            inter_area = inter_x * inter_y
+            min_area = max(1, min(box.area, target.area))
+            containment = inter_area / float(min_area)
+            if containment >= 0.65 and max_h <= 64:
+                return idx
+            if (max_h / float(min_h)) > max_height_ratio:
+                continue
+            if (inter_y / float(min_h)) < vertical_overlap_threshold:
+                continue
+            if containment >= containment_threshold:
+                return idx
+            if (inter_x / float(min_w)) >= 0.25 and (inter_y / float(min_h)) >= 0.60:
+                return idx
+        return None

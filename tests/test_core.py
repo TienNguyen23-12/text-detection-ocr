@@ -269,6 +269,36 @@ class CoreContractsAndPipelineTests(unittest.TestCase):
         self.assertAlmostEqual(metrics.mean_average_precision, 0.0)
         self.assertAlmostEqual(metrics.word_error_rate, 0.0)
 
+    def test_pipeline_ocr_skip_stages_keeps_geometry_but_skips_contrast_for_ocr(
+        self,
+    ) -> None:
+        class AddTenPreprocessor(BasePreprocessor):
+            def __init__(self, stage_name: str, delta: int) -> None:
+                self._stage_name = stage_name
+                self._delta = delta
+
+            @property
+            def name(self) -> str:
+                return self._stage_name
+
+            def process(self, image: np.ndarray) -> np.ndarray:
+                return ensure_uint8(to_float32(image) + self._delta)
+
+        image = np.full((60, 80, 3), 100, dtype=np.uint8)
+        pipeline = TextDetectionOCRPipeline(
+            preprocessors=[
+                AddTenPreprocessor("deskew", 10),
+                AddTenPreprocessor("adaptive_restore", 20),
+                AddTenPreprocessor("clahe", 30),
+            ],
+            detector=StubDetector(),
+            recognizer=StubRecognizer(),
+            ocr_skip_stages=("adaptive_restore", "clahe"),
+        )
+        result = pipeline.run(image)
+        self.assertEqual(int(result.preprocessed_image[0, 0, 0]), 160)
+        self.assertEqual(result.detections[0].text, "VAL_110")
+
 
 if __name__ == "__main__":
     unittest.main()
