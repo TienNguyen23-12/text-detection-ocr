@@ -32,7 +32,6 @@ try:
     from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap
     from PyQt6.QtWidgets import (
         QApplication,
-        QCheckBox,
         QComboBox,
         QFileDialog,
         QFrame,
@@ -62,7 +61,6 @@ except ModuleNotFoundError:
     QPainter = None
     QPixmap = None
     QApplication = None
-    QCheckBox = None
     QComboBox = None
     QFileDialog = None
     QFrame = None
@@ -319,6 +317,7 @@ class MainWindow(_WindowBase):
         self._displayed_image: np.ndarray | None = None
         self._worker: PipelineWorker | None = None
         self._feedback_worker: FeedbackSyncWorker | None = None
+        self._camera_active = False
 
         self.setWindowTitle("HCM-UTE Xử Lý Ảnh Số — Nhận Dạng Chữ Trong Ảnh (OCR)")
         self.resize(1320, 840)
@@ -380,10 +379,6 @@ class MainWindow(_WindowBase):
         self.label_mode_combo.addItem("Nhãn đầy đủ", "full")
         self.label_mode_combo.currentIndexChanged.connect(self._on_label_mode_changed)
 
-        self.watermark_checkbox = QCheckBox("Khử watermark màu")
-        self.watermark_checkbox.setChecked(False)
-        self.watermark_checkbox.stateChanged.connect(self._on_pipeline_config_changed)
-
         self.cnn_weights_btn = QPushButton("Trọng số CNN (.pth)")
         self.cnn_weights_btn.clicked.connect(self._select_cnn_weights)
 
@@ -399,6 +394,10 @@ class MainWindow(_WindowBase):
         self.camera_btn = QPushButton("Bật Camera")
         self.camera_btn.clicked.connect(self._start_camera)
 
+        self.capture_btn = QPushButton("Chụp & Nhận diện")
+        self.capture_btn.setEnabled(False)
+        self.capture_btn.clicked.connect(self._capture_camera_frame)
+
         self.stop_btn = QPushButton("Dừng")
         self.stop_btn.clicked.connect(self._stop_worker)
 
@@ -413,7 +412,6 @@ class MainWindow(_WindowBase):
         config_row.addWidget(self.language_combo, stretch=2)
         config_row.addWidget(QLabel("Nhãn:"))
         config_row.addWidget(self.label_mode_combo, stretch=1)
-        config_row.addWidget(self.watermark_checkbox)
 
         action_row.addWidget(self.cnn_weights_btn)
         action_row.addWidget(self.east_weights_btn)
@@ -421,6 +419,7 @@ class MainWindow(_WindowBase):
         action_row.addWidget(self.open_image_btn)
         action_row.addWidget(self.open_video_btn)
         action_row.addWidget(self.camera_btn)
+        action_row.addWidget(self.capture_btn)
         action_row.addWidget(self.stop_btn)
         action_row.addWidget(self.save_btn)
 
@@ -515,22 +514,25 @@ class MainWindow(_WindowBase):
         layout.addWidget(self.stages_scroll)
         return container
 
+    def _connect_worker_signals(self, worker: PipelineWorker) -> None:
+        worker.preview_ready.connect(self._on_preview_ready)
+        worker.result_ready.connect(self._on_result_ready)
+        worker.status_changed.connect(self.statusBar().showMessage)
+        worker.error_occurred.connect(self._on_worker_error)
+        worker.stream_finished.connect(self._on_stream_finished)
+
     def _apply_initial_pipeline(self) -> None:
         pipeline = self._try_build_active_pipeline()
         if pipeline is None:
             return
         self._worker = PipelineWorker(pipeline=pipeline, parent=self)
-        self._worker.preview_ready.connect(self._on_preview_ready)
-        self._worker.result_ready.connect(self._on_result_ready)
-        self._worker.status_changed.connect(self.statusBar().showMessage)
-        self._worker.error_occurred.connect(self._on_worker_error)
+        self._connect_worker_signals(self._worker)
 
     def _try_build_active_pipeline(self) -> Any | None:
         preset_key = str(self.preset_combo.currentData())
         recognizer_kind = str(self.recognizer_combo.currentData())
         language = str(self.language_combo.currentData())
         overlay_label_mode = str(self.label_mode_combo.currentData())
-        suppress_watermark = bool(self.watermark_checkbox.isChecked())
         try:
             pipeline = self._factory.build_pipeline(
                 preset_key=preset_key,
@@ -539,7 +541,6 @@ class MainWindow(_WindowBase):
                 east_model_path=self._east_model_path,
                 language=language,
                 overlay_label_mode=overlay_label_mode,
-                suppress_watermark=suppress_watermark,
             )
             if recognizer_kind == "tesseract" and resolve_tesseract_cmd() is None:
                 self.statusBar().showMessage(
@@ -560,10 +561,7 @@ class MainWindow(_WindowBase):
             return
         if self._worker is None:
             self._worker = PipelineWorker(pipeline=pipeline, parent=self)
-            self._worker.preview_ready.connect(self._on_preview_ready)
-            self._worker.result_ready.connect(self._on_result_ready)
-            self._worker.status_changed.connect(self.statusBar().showMessage)
-            self._worker.error_occurred.connect(self._on_worker_error)
+            self._connect_worker_signals(self._worker)
         else:
             self._worker.set_pipeline(pipeline)
 
@@ -620,7 +618,18 @@ class MainWindow(_WindowBase):
             self._start_stream(selected)
 
     def _start_camera(self) -> None:
-        self._start_stream(0)
+        self._start_stream(0, enable_capture=True)
+
+    def _capture_camera_frame(self) -> None:
+        if self._worker is None:
+            return
+        captured = self._worker.get_latest_raw_frame()
+        if captured is None:
+            self.statusBar().showMessage("Chưa nhận được khung hình từ camera.")
+            return
+        self._camera_active = False
+        self.capture_btn.setEnabled(False)
+        self.run_on_image(captured)
 
     def run_on_image(self, image: np.ndarray) -> None:
         self._stop_worker()
@@ -641,20 +650,33 @@ class MainWindow(_WindowBase):
         self._worker.set_image_source(self._current_image)
         self._worker.start()
 
-    def _start_stream(self, source: str | int) -> None:
+    def _start_stream(
+        self,
+        source: str | int,
+        enable_capture: bool = False,
+    ) -> None:
         self._stop_worker()
         pipeline = self._try_build_active_pipeline()
         if pipeline is None or self._worker is None:
             return
         self._current_image = None
+        self._camera_active = enable_capture
+        self.capture_btn.setEnabled(enable_capture)
         self._worker.set_pipeline(pipeline)
         self._worker.set_stream_source(source)
         self._worker.start()
 
     def _stop_worker(self) -> None:
+        self._camera_active = False
+        self.capture_btn.setEnabled(False)
         if self._worker is not None and self._worker.isRunning():
             self._worker.stop_processing()
             self._worker.wait(2000)
+
+    def _on_stream_finished(self) -> None:
+        if self._camera_active:
+            self._camera_active = False
+            self.capture_btn.setEnabled(False)
 
     def _on_preview_ready(self, frame: np.ndarray, fps: float) -> None:
         self.fps_label.setText(f"FPS: {fps:.1f}")

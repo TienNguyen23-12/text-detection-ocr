@@ -6,7 +6,6 @@ from src.preprocessing.binarization import (
     OtsuThresholdPreprocessor,
 )
 from src.preprocessing.contrast import (
-    ChromaticWatermarkSuppressionPreprocessor,
     ClaheContrastPreprocessor,
     GammaContrastPreprocessor,
     HistogramEqualizationPreprocessor,
@@ -28,7 +27,6 @@ __all__ = [
     "AdaptiveBlurSharpnessPreprocessor",
     "AdaptiveMedianDenoisePreprocessor",
     "AdaptiveThresholdPreprocessor",
-    "ChromaticWatermarkSuppressionPreprocessor",
     "ClaheContrastPreprocessor",
     "DeskewPreprocessor",
     "DocumentAugmentor",

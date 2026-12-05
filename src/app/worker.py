@@ -31,7 +31,6 @@ from src.pipeline.feedback_sync import (
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
     AdaptiveBlurSharpnessPreprocessor,
-    ChromaticWatermarkSuppressionPreprocessor,
     ClaheContrastPreprocessor,
     DeskewPreprocessor,
 )
@@ -209,25 +208,16 @@ class PipelineFactory:
                 return candidate
         return None
 
-    def build_dip_preprocessors(
-        self,
-        suppress_watermark: bool = False,
-    ) -> list[BasePreprocessor]:
-        steps: list[BasePreprocessor] = []
-        if suppress_watermark:
-            steps.append(ChromaticWatermarkSuppressionPreprocessor())
-        steps.extend(
-            [
-                DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
-                AdaptiveBlurSharpnessPreprocessor(
-                    blur_laplacian_threshold=160.0,
-                    deblur_sigma=1.0,
-                    deblur_weight_k=0.85,
-                ),
-                ClaheContrastPreprocessor(clip_limit=1.5, tile_grid_size=(8, 8)),
-            ]
-        )
-        return steps
+    def build_dip_preprocessors(self) -> list[BasePreprocessor]:
+        return [
+            DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
+            AdaptiveBlurSharpnessPreprocessor(
+                blur_laplacian_threshold=160.0,
+                deblur_sigma=1.0,
+                deblur_weight_k=0.85,
+            ),
+            ClaheContrastPreprocessor(clip_limit=1.5, tile_grid_size=(8, 8)),
+        ]
 
     def build_roi_preprocessors(self) -> list[BasePreprocessor]:
         return []
@@ -323,7 +313,6 @@ class PipelineFactory:
         east_net: Any | None = None,
         disable_dawg: bool = True,
         overlay_label_mode: str = "full",
-        suppress_watermark: bool = False,
     ) -> TextDetectionOCRPipeline:
         preset = next(
             (spec for spec in self.PRESETS if spec.key == preset_key),
@@ -332,11 +321,7 @@ class PipelineFactory:
         if preset is None:
             raise ValueError(f"Unsupported preset_key: {preset_key}")
 
-        preprocessors = (
-            self.build_dip_preprocessors(suppress_watermark=suppress_watermark)
-            if preset.uses_dip
-            else []
-        )
+        preprocessors = self.build_dip_preprocessors() if preset.uses_dip else []
         roi_preprocessors = self.build_roi_preprocessors() if preset.uses_dip else []
         detector = self.build_detector(
             detector_kind=preset.detector_kind,
@@ -386,6 +371,7 @@ class PipelineWorker(_ThreadBase):
         self._model_lock = threading.Lock()
         self._image_source: np.ndarray | None = None
         self._stream_source: str | int | None = None
+        self._latest_raw_frame: np.ndarray | None = None
         self._stop_requested = False
         self._stream_max_width = max(160, stream_max_width)
         self._stream_max_boxes = max(1, stream_max_boxes)
@@ -408,12 +394,22 @@ class PipelineWorker(_ThreadBase):
         validate_image(image)
         self._image_source = image.copy()
         self._stream_source = None
+        with self._lock:
+            self._latest_raw_frame = None
         self._stop_requested = False
 
     def set_stream_source(self, source: str | int) -> None:
         self._stream_source = source
         self._image_source = None
+        with self._lock:
+            self._latest_raw_frame = None
         self._stop_requested = False
+
+    def get_latest_raw_frame(self) -> np.ndarray | None:
+        with self._lock:
+            if self._latest_raw_frame is None:
+                return None
+            return self._latest_raw_frame.copy()
 
     def stop_processing(self) -> None:
         self._stop_requested = True
@@ -493,6 +489,9 @@ class PipelineWorker(_ThreadBase):
                 ok, raw_frame = capture.read()
                 if not ok or raw_frame is None:
                     break
+
+                with self._lock:
+                    self._latest_raw_frame = raw_frame.copy()
 
                 frame = resize_frame_for_stream(raw_frame, self._stream_max_width)
                 now = perf_counter()

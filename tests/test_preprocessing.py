@@ -10,7 +10,6 @@ from src.preprocessing.binarization import (
     OtsuThresholdPreprocessor,
 )
 from src.preprocessing.contrast import (
-    ChromaticWatermarkSuppressionPreprocessor,
     ClaheContrastPreprocessor,
     GammaContrastPreprocessor,
     HistogramEqualizationPreprocessor,
@@ -162,63 +161,6 @@ class ContrastTests(unittest.TestCase):
         self.assertLess(float(darker.mean()), float(midtone.mean()))
         with self.assertRaises(ValueError):
             GammaContrastPreprocessor(gamma=0.0)
-
-    def test_chromatic_watermark_suppression_clears_red_stamp_and_keeps_black_text(
-        self,
-    ) -> None:
-        receipt = np.full((80, 180, 3), 235, dtype=np.uint8)
-        cv2.putText(
-            receipt,
-            "33,000.00",
-            (12, 52),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (25, 25, 25),
-            2,
-        )
-        cv2.rectangle(receipt, (125, 20), (165, 60), (70, 75, 230), -1)
-
-        processor = ChromaticWatermarkSuppressionPreprocessor()
-        cleaned = processor.process(receipt)
-
-        self.assertEqual(cleaned.shape, receipt.shape)
-        self.assertEqual(cleaned.dtype, np.uint8)
-        stamp_region = cleaned[25:55, 130:160]
-        self.assertGreater(float(stamp_region.mean()), 200.0)
-        self.assertLess(float(cleaned[30:55, 12:110].min()), 60.0)
-
-        gray = np.full((32, 32), 180, dtype=np.uint8)
-        self.assertTrue(np.array_equal(processor.process(gray), gray))
-
-    def test_chromatic_watermark_suppression_preserves_cleartype_and_highlighted_text(
-        self,
-    ) -> None:
-        screenshot = np.full((80, 220, 3), 255, dtype=np.uint8)
-        screenshot[45:72, 10:210] = (250, 240, 175)
-        cv2.putText(
-            screenshot,
-            "Question A",
-            (16, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (25, 25, 25),
-            1,
-        )
-        screenshot[16:32, 15] = (120, 165, 235)
-        cv2.putText(
-            screenshot,
-            "Option D",
-            (16, 64),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (20, 20, 20),
-            1,
-        )
-
-        cleaned = ChromaticWatermarkSuppressionPreprocessor().process(screenshot)
-
-        self.assertLess(int(cleaned[12:34, 16:140].min()), 50)
-        self.assertLess(int(cleaned[46:70, 16:140].min()), 50)
 
 
 class RestorationTests(unittest.TestCase):
