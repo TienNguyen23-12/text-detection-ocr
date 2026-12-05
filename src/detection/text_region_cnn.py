@@ -122,22 +122,15 @@ class HybridCNNTextDetector(BaseTextDetector):
 
         gray = to_grayscale(image)
         patches: list[np.ndarray] = []
-        valid_candidates: list[BoundingBox] = []
-        target_height, target_width = self._patch_size
+        candidate_slices: list[tuple[BoundingBox, int, int]] = []
 
         for box in candidates:
-            roi = crop_bounding_box(gray, box, padding=self._roi_padding_px)
-            if roi is None:
+            box_patches = self._extract_box_patches(gray, box)
+            if not box_patches:
                 continue
-            resized, _, _ = self._augmentor.resize_with_pad(
-                roi,
-                target_width=target_width,
-                target_height=target_height,
-                pad_value=0,
-            )
-            normalized = self._augmentor.normalize_zero_one(resized)
-            patches.append(normalized[np.newaxis, :, :])
-            valid_candidates.append(box)
+            start_idx = len(patches)
+            patches.extend(box_patches)
+            candidate_slices.append((box, start_idx, len(patches)))
 
         if not patches:
             return []
@@ -150,8 +143,9 @@ class HybridCNNTextDetector(BaseTextDetector):
             probabilities = torch.softmax(logits, dim=1)[:, 1].cpu().tolist()
 
         accepted: list[BoundingBox] = []
-        for box, prob in zip(valid_candidates, probabilities, strict=True):
-            if float(prob) < self._confidence_threshold:
+        for box, start_idx, end_idx in candidate_slices:
+            prob = max(float(p) for p in probabilities[start_idx:end_idx])
+            if prob < self._confidence_threshold:
                 continue
             accepted.append(
                 BoundingBox(
@@ -164,6 +158,48 @@ class HybridCNNTextDetector(BaseTextDetector):
                 )
             )
         return accepted
+
+    def _extract_box_patches(
+        self,
+        gray: np.ndarray,
+        box: BoundingBox,
+    ) -> list[np.ndarray]:
+        roi = crop_bounding_box(gray, box, padding=self._roi_padding_px)
+        if roi is None:
+            return []
+        roi_height, roi_width = roi.shape[:2]
+        aspect_ratio = box.width / float(max(1, box.height))
+        if aspect_ratio <= 3.5 or roi_width <= roi_height * 3:
+            return [self._prepare_patch(roi)]
+
+        target_height, target_width = self._patch_size
+        window_width = min(roi_width, max(int(round(roi_height * 2.5)), target_width))
+        if window_width >= roi_width:
+            return [self._prepare_patch(roi)]
+
+        stride = max(1.0, window_width * 0.6)
+        num_windows = min(
+            5, max(2, int(np.ceil((roi_width - window_width) / stride)) + 1)
+        )
+        starts = np.linspace(0, roi_width - window_width, num=num_windows, dtype=int)
+        seen_starts: list[int] = []
+        for start_x in starts.tolist():
+            if start_x not in seen_starts:
+                seen_starts.append(start_x)
+        return [
+            self._prepare_patch(roi[:, sx : sx + window_width]) for sx in seen_starts
+        ]
+
+    def _prepare_patch(self, roi: np.ndarray) -> np.ndarray:
+        target_height, target_width = self._patch_size
+        resized, _, _ = self._augmentor.resize_with_pad(
+            roi,
+            target_width=target_width,
+            target_height=target_height,
+            pad_value=0,
+        )
+        normalized = self._augmentor.normalize_zero_one(resized)
+        return normalized[np.newaxis, :, :]
 
     def reload_weights(self, weights_path: str | Path) -> None:
         self._load_weights(Path(weights_path))

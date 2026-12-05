@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 
 import numpy as np
@@ -28,6 +29,7 @@ class TextDetectionOCRPipeline:
         roi_padding_x: int | None = None,
         roi_padding_y: int | None = None,
         overlay_label_mode: str = "full",
+        ocr_skip_stages: tuple[str, ...] = (),
     ) -> None:
         self._preprocessors = list(preprocessors)
         self._detector = detector
@@ -37,17 +39,18 @@ class TextDetectionOCRPipeline:
         self._roi_padding_x = None if roi_padding_x is None else max(0, roi_padding_x)
         self._roi_padding_y = None if roi_padding_y is None else max(0, roi_padding_y)
         self._overlay_label_mode = overlay_label_mode
+        self._ocr_skip_stages = frozenset(ocr_skip_stages)
 
     def run(self, image: np.ndarray) -> PipelineResult:
         validate_image(image)
         started_at = perf_counter()
         artifacts: list[PipelineStageArtifact] = []
 
-        preprocessed = self._apply_preprocessors(
-            image, self._preprocessors, "preprocess", artifacts
+        preprocessed, ocr_source = self._apply_preprocessors_with_ocr_source(
+            image, artifacts
         )
         boxes = sort_boxes_reading_order(self._detector.detect(preprocessed))
-        recognitions = self._recognize_boxes(preprocessed, boxes, artifacts)
+        recognitions = self._recognize_boxes(ocr_source, boxes, artifacts)
 
         overlay = draw_ocr_overlay(
             preprocessed, recognitions, label_mode=self._overlay_label_mode
@@ -68,6 +71,36 @@ class TextDetectionOCRPipeline:
             artifacts=artifacts,
             elapsed_ms=elapsed_ms,
         )
+
+    def _apply_preprocessors_with_ocr_source(
+        self,
+        image: np.ndarray,
+        artifacts: list[PipelineStageArtifact],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if not self._ocr_skip_stages:
+            preprocessed = self._apply_preprocessors(
+                image, self._preprocessors, "preprocess", artifacts
+            )
+            return preprocessed, preprocessed
+
+        current = image.copy()
+        ocr_source = image.copy()
+        skipped_any = False
+        for step in self._preprocessors:
+            current = step.process(current)
+            artifacts.append(
+                PipelineStageArtifact(
+                    stage_name=f"preprocess:{step.name}",
+                    image=current.copy(),
+                )
+            )
+            if step.name in self._ocr_skip_stages:
+                skipped_any = True
+            elif skipped_any:
+                ocr_source = step.process(ocr_source)
+            else:
+                ocr_source = current.copy()
+        return current, ocr_source
 
     def _apply_preprocessors(
         self,
@@ -93,20 +126,51 @@ class TextDetectionOCRPipeline:
         boxes: list[BoundingBox],
         artifacts: list[PipelineStageArtifact],
     ) -> list[RecognizedText]:
+        if len(boxes) >= 4 and self._recognizer.name.startswith("tesseract_"):
+            worker_count = min(4, len(boxes))
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                outputs = list(
+                    executor.map(
+                        lambda item: self._recognize_single_box(
+                            item[0], image, item[1]
+                        ),
+                        enumerate(boxes),
+                    )
+                )
+        else:
+            outputs = [
+                self._recognize_single_box(index, image, box)
+                for index, box in enumerate(boxes)
+            ]
+
         results: list[RecognizedText] = []
-        for index, box in enumerate(boxes):
-            roi = crop_bounding_box(
-                image,
-                box,
-                padding=self._roi_padding_px,
-                padding_x=self._roi_padding_x,
-                padding_y=self._roi_padding_y,
-            )
-            if roi is None:
-                continue
-            processed_roi = self._apply_preprocessors(
-                roi, self._roi_preprocessors, f"roi_{index}", artifacts
-            )
-            text, confidence = self._recognizer.recognize(processed_roi)
-            results.append(RecognizedText(box=box, text=text, confidence=confidence))
+        for recognition, roi_artifacts in outputs:
+            artifacts.extend(roi_artifacts)
+            if recognition is not None:
+                results.append(recognition)
         return results
+
+    def _recognize_single_box(
+        self,
+        index: int,
+        image: np.ndarray,
+        box: BoundingBox,
+    ) -> tuple[RecognizedText | None, list[PipelineStageArtifact]]:
+        roi = crop_bounding_box(
+            image,
+            box,
+            padding=self._roi_padding_px,
+            padding_x=self._roi_padding_x,
+            padding_y=self._roi_padding_y,
+        )
+        if roi is None:
+            return (None, [])
+        roi_artifacts: list[PipelineStageArtifact] = []
+        processed_roi = self._apply_preprocessors(
+            roi, self._roi_preprocessors, f"roi_{index}", roi_artifacts
+        )
+        text, confidence = self._recognizer.recognize(processed_roi)
+        return (
+            RecognizedText(box=box, text=text, confidence=confidence),
+            roi_artifacts,
+        )

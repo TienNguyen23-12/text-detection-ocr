@@ -293,6 +293,9 @@ class PyQt6AppTests(unittest.TestCase):
         self.assertIn("24.5", window.fps_label.text())
         self.assertIsNotNone(window.preview_label.pixmap())
         self.assertGreaterEqual(window._stages_layout.count(), 3)
+        self.assertEqual(window.language_combo.count(), 1)
+        self.assertEqual(window.language_combo.currentData(), "eng")
+        self.assertNotIn("vie", window.language_combo.currentText().lower())
         window.close()
 
     def test_main_window_saves_edited_feedback_and_flushes_on_close(self) -> None:

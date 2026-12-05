@@ -235,7 +235,7 @@ class PipelineFactory:
     def build_recognizer(
         self,
         recognizer_kind: str = "tesseract",
-        language: str = "auto",
+        language: str = "eng",
         ocr_backend: Any | None = None,
         disable_dawg: bool = True,
     ) -> BaseTextRecognizer:
@@ -318,7 +318,7 @@ class PipelineFactory:
         recognizer_kind: str = "tesseract",
         cnn_weights_path: Path | None = None,
         east_model_path: Path | None = None,
-        language: str = "auto",
+        language: str = "eng",
         ocr_backend: Any | None = None,
         east_net: Any | None = None,
         disable_dawg: bool = True,
@@ -355,10 +355,11 @@ class PipelineFactory:
             detector=detector,
             recognizer=recognizer,
             roi_preprocessors=roi_preprocessors,
-            roi_padding_px=2,
-            roi_padding_x=4,
+            roi_padding_px=4,
+            roi_padding_x=6,
             roi_padding_y=2,
             overlay_label_mode=overlay_label_mode,
+            ocr_skip_stages=("adaptive_restore", "clahe") if preset.uses_dip else (),
         )
 
 
@@ -467,6 +468,10 @@ class PipelineWorker(_ThreadBase):
             recognizer=base_pipeline._recognizer,
             roi_preprocessors=list(base_pipeline._roi_preprocessors),
             roi_padding_px=base_pipeline._roi_padding_px,
+            roi_padding_x=base_pipeline._roi_padding_x,
+            roi_padding_y=base_pipeline._roi_padding_y,
+            overlay_label_mode=base_pipeline._overlay_label_mode,
+            ocr_skip_stages=tuple(base_pipeline._ocr_skip_stages),
         )
 
     def _run_video_stream(self, source: str | int) -> None:
