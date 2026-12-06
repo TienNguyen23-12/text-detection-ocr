@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -487,6 +488,80 @@ class PyQt6AppTests(unittest.TestCase):
         window.preview_view.reset_zoom()
         self._app.processEvents()
         self.assertEqual(window.zoom_label.text(), "Zoom: 100%")
+        window.close()
+
+    def test_pipeline_worker_live_stream_keeps_full_res_raw_frame_for_capture(
+        self,
+    ) -> None:
+        full_frame = np.full((720, 1280, 3), 235, dtype=np.uint8)
+        cv2.putText(
+            full_frame,
+            "CAPTURE TEST",
+            (120, 360),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            2.0,
+            (20, 20, 20),
+            4,
+        )
+
+        class FakeVideoCapture:
+            def __init__(self, _source: object) -> None:
+                self._remaining = 3
+
+            def isOpened(self) -> bool:
+                return True
+
+            def read(self) -> tuple[bool, np.ndarray | None]:
+                if self._remaining <= 0:
+                    return False, None
+                self._remaining -= 1
+                return True, full_frame.copy()
+
+            def release(self) -> None:
+                return None
+
+        factory = PipelineFactory()
+        pipeline = factory.build_pipeline("baseline_classical")
+        worker = PipelineWorker(pipeline=pipeline, ocr_interval_s=0.05)
+        previews: list[np.ndarray] = []
+        worker.preview_ready.connect(lambda frame, _fps: previews.append(frame))
+
+        with patch("src.app.worker.cv2.VideoCapture", FakeVideoCapture):
+            worker.set_stream_source(0)
+            worker.start()
+            self.assertTrue(worker.wait(5000))
+            self._app.processEvents()
+
+        self.assertEqual(len(previews), 3)
+        self.assertEqual(previews[0].shape[1], 640)
+        latest = worker.get_latest_raw_frame()
+        self.assertIsNotNone(latest)
+        assert latest is not None
+        self.assertEqual(latest.shape, (720, 1280, 3))
+
+    def test_main_window_camera_capture_button_runs_ocr_on_captured_frame(self) -> None:
+        window = MainWindow(feedback_workflow=None)
+        self.assertFalse(window.capture_btn.isEnabled())
+
+        captured_frame = self._build_document_image()
+        assert window._worker is not None
+        with window._worker._lock:
+            window._worker._latest_raw_frame = captured_frame.copy()
+        window._camera_active = True
+        window.capture_btn.setEnabled(True)
+
+        seen_images: list[np.ndarray] = []
+        with patch.object(
+            window,
+            "run_on_image",
+            side_effect=lambda img: seen_images.append(img.copy()),
+        ):
+            window._capture_camera_frame()
+
+        self.assertFalse(window.capture_btn.isEnabled())
+        self.assertFalse(window._camera_active)
+        self.assertEqual(len(seen_images), 1)
+        np.testing.assert_array_equal(seen_images[0], captured_frame)
         window.close()
 
 

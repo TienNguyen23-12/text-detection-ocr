@@ -1,14 +1,7 @@
 import cv2
 import numpy as np
 
-from src.core.image_utils import (
-    bgr_to_hsi,
-    ensure_uint8,
-    hsi_to_bgr,
-    to_float32,
-    validate_image,
-)
-from src.core.interfaces import BasePreprocessor
+from src.core.image_utils import ensure_uint8, to_float32
 from src.preprocessing.base import LuminancePreprocessor, compute_gaussian_kernel_size
 
 
@@ -145,99 +138,3 @@ class GammaContrastPreprocessor(LuminancePreprocessor):
         normalized = to_float32(channel) / 255.0
         transformed = self._gain_c * np.power(normalized, self._gamma)
         return ensure_uint8(np.clip(transformed, 0.0, 1.0) * 255.0)
-
-
-class ChromaticWatermarkSuppressionPreprocessor(BasePreprocessor):
-    def __init__(
-        self,
-        min_saturation: float = 0.25,
-        min_intensity: float = 0.40,
-        close_kernel_size: tuple[int, int] = (21, 21),
-        open_kernel_size: tuple[int, int] = (5, 5),
-        dilate_kernel_size: tuple[int, int] = (3, 3),
-    ) -> None:
-        if not 0.0 < min_saturation <= 1.0:
-            raise ValueError(
-                f"min_saturation must be in (0.0, 1.0], got {min_saturation}"
-            )
-        if not 0.0 <= min_intensity <= 1.0:
-            raise ValueError(
-                f"min_intensity must be in [0.0, 1.0], got {min_intensity}"
-            )
-        if close_kernel_size[0] <= 0 or close_kernel_size[1] <= 0:
-            raise ValueError("close_kernel_size dimensions must be > 0")
-        if open_kernel_size[0] <= 0 or open_kernel_size[1] <= 0:
-            raise ValueError("open_kernel_size dimensions must be > 0")
-        if dilate_kernel_size[0] <= 0 or dilate_kernel_size[1] <= 0:
-            raise ValueError("dilate_kernel_size dimensions must be > 0")
-
-        self._min_saturation = min_saturation
-        self._min_intensity = min_intensity
-        self._close_kernel_size = close_kernel_size
-        self._open_kernel_size = open_kernel_size
-        self._dilate_kernel_size = dilate_kernel_size
-
-    @property
-    def name(self) -> str:
-        return "chromatic_watermark_suppression"
-
-    def process(self, image: np.ndarray) -> np.ndarray:
-        validate_image(image)
-        uint8_image = ensure_uint8(image)
-        if uint8_image.ndim == 2 or uint8_image.shape[2] == 1:
-            return uint8_image.copy()
-
-        hue, saturation, intensity = bgr_to_hsi(uint8_image)
-        if float(np.max(saturation)) < self._min_saturation:
-            return uint8_image.copy()
-
-        raw_mask = (
-            (saturation >= self._min_saturation) & (intensity >= self._min_intensity)
-        ).astype(np.uint8) * 255
-        if not np.any(raw_mask):
-            return uint8_image.copy()
-
-        open_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, self._open_kernel_size)
-        opened_mask = cv2.morphologyEx(
-            raw_mask,
-            cv2.MORPH_OPEN,
-            open_kernel,
-            borderType=cv2.BORDER_REPLICATE,
-        )
-        if not np.any(opened_mask):
-            return uint8_image.copy()
-
-        dilate_kernel = cv2.getStructuringElement(
-            cv2.MORPH_RECT, self._dilate_kernel_size
-        )
-        dilated = cv2.dilate(
-            opened_mask, dilate_kernel, borderType=cv2.BORDER_REPLICATE
-        )
-        effective_mask = (dilated > 0) & (intensity >= self._min_intensity)
-        if not np.any(effective_mask):
-            return uint8_image.copy()
-
-        intensity_u8 = ensure_uint8(intensity * 255.0)
-        close_kernel = cv2.getStructuringElement(
-            cv2.MORPH_ELLIPSE, self._close_kernel_size
-        )
-        closed_intensity = (
-            cv2.morphologyEx(
-                intensity_u8,
-                cv2.MORPH_CLOSE,
-                close_kernel,
-                borderType=cv2.BORDER_REPLICATE,
-            ).astype(np.float32)
-            / 255.0
-        )
-        non_masked = intensity[~effective_mask]
-        paper_fallback = (
-            float(np.percentile(non_masked, 75)) if non_masked.size > 0 else 1.0
-        )
-        background_intensity = np.maximum(closed_intensity, paper_fallback)
-
-        updated_intensity = np.where(effective_mask, background_intensity, intensity)
-        updated_saturation = np.where(effective_mask, 0.0, saturation).astype(
-            np.float32
-        )
-        return hsi_to_bgr(hue, updated_saturation, updated_intensity)
