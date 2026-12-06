@@ -19,7 +19,6 @@ from src.core.models import EvaluationMetrics, RecognizedText
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
     AdaptiveMedianDenoisePreprocessor,
-    ChromaticWatermarkSuppressionPreprocessor,
     ClaheContrastPreprocessor,
     DeskewPreprocessor,
     DocumentAugmentor,
@@ -74,7 +73,6 @@ class AblationRunner:
         self._augmentor = DocumentAugmentor() if augmentor is None else augmentor
 
     def build_default_ablation_configs(self) -> dict[str, list[BasePreprocessor]]:
-        watermark = ChromaticWatermarkSuppressionPreprocessor()
         denoise = AdaptiveMedianDenoisePreprocessor(max_kernel_size=7)
         contrast = ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8))
         homomorphic = HomomorphicIlluminationPreprocessor(
@@ -86,18 +84,16 @@ class AblationRunner:
         deskew = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
         return {
             "no_preprocessing": [],
-            "watermark_suppression_only": [watermark],
             "denoise_only": [denoise],
             "contrast_clahe_only": [contrast],
             "homomorphic_only": [homomorphic],
             "unsharp_only": [unsharp],
             "deskew_only": [deskew],
-            "full_dip": [watermark, denoise, contrast, unsharp, deskew],
-            "full_dip_without_watermark": [denoise, contrast, unsharp, deskew],
-            "full_dip_without_denoise": [watermark, contrast, unsharp, deskew],
-            "full_dip_without_contrast": [watermark, denoise, unsharp, deskew],
-            "full_dip_without_unsharp": [watermark, denoise, contrast, deskew],
-            "full_dip_without_deskew": [watermark, denoise, contrast, unsharp],
+            "full_dip": [denoise, contrast, unsharp, deskew],
+            "full_dip_without_denoise": [contrast, unsharp, deskew],
+            "full_dip_without_contrast": [denoise, unsharp, deskew],
+            "full_dip_without_unsharp": [denoise, contrast, deskew],
+            "full_dip_without_deskew": [denoise, contrast, unsharp],
         }
 
     def build_default_robustness_configs(self) -> dict[str, list[BasePreprocessor]]:
