@@ -19,25 +19,39 @@ class ClaheContrastPreprocessor(LuminancePreprocessor):
         self,
         clip_limit: float = 2.0,
         tile_grid_size: tuple[int, int] = (8, 8),
+        skip_dynamic_range: float | None = None,
     ) -> None:
         if clip_limit <= 0.0:
             raise ValueError(f"clip_limit must be > 0, got {clip_limit}")
+        if skip_dynamic_range is not None and skip_dynamic_range <= 0.0:
+            raise ValueError(
+                f"skip_dynamic_range must be > 0, got {skip_dynamic_range}"
+            )
         if tile_grid_size[0] <= 0 or tile_grid_size[1] <= 0:
             raise ValueError(
                 f"tile_grid_size dimensions must be > 0, got {tile_grid_size}"
             )
         self._clip_limit = clip_limit
         self._tile_grid_size = tile_grid_size
+        self._skip_dynamic_range = skip_dynamic_range
 
     @property
     def name(self) -> str:
         return "clahe"
 
     def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
+        if self._is_dynamic_range_wide_enough(channel):
+            return channel.copy()
         clahe = cv2.createCLAHE(
             clipLimit=self._clip_limit, tileGridSize=self._tile_grid_size
         )
         return clahe.apply(channel)
+
+    def _is_dynamic_range_wide_enough(self, channel: np.ndarray) -> bool:
+        if self._skip_dynamic_range is None:
+            return False
+        low, high = np.percentile(channel, (2.0, 98.0))
+        return float(high - low) >= self._skip_dynamic_range
 
 
 class HomomorphicIlluminationPreprocessor(LuminancePreprocessor):

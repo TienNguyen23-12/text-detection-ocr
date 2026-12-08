@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import cv2
 import numpy as np
 
@@ -82,6 +84,11 @@ class WienerDeblurPreprocessor(LuminancePreprocessor):
 
 
 class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
+    _NOISE_KERNEL: ClassVar[np.ndarray] = np.array(
+        [[1.0, -2.0, 1.0], [-2.0, 4.0, -2.0], [1.0, -2.0, 1.0]], dtype=np.float32
+    )
+    _NOISE_KERNEL_NORM: ClassVar[float] = 6.0
+    _MAD_TO_SIGMA: ClassVar[float] = 0.6745
     _NEIGHBOR_OFFSETS: tuple[tuple[int, int], ...] = (
         (-1, -1),
         (-1, 0),
@@ -95,16 +102,19 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
 
     def __init__(
         self,
-        blur_laplacian_threshold: float = 160.0,
+        blur_sharpness_threshold: float = 0.2,
         deblur_sigma: float = 1.0,
         deblur_weight_k: float = 0.85,
         denoise_kernel_size: int = 3,
         impulse_diff_threshold: float = 40.0,
         impulse_ratio_threshold: float = 0.003,
         measurement_long_side: int = 1000,
+        gaussian_noise_sigma_threshold: float = 2.0,
     ) -> None:
-        if blur_laplacian_threshold <= 0.0:
-            raise ValueError("blur_laplacian_threshold must be > 0")
+        if blur_sharpness_threshold <= 0.0:
+            raise ValueError("blur_sharpness_threshold must be > 0")
+        if gaussian_noise_sigma_threshold <= 0.0:
+            raise ValueError("gaussian_noise_sigma_threshold must be > 0")
         if deblur_sigma <= 0.0 or deblur_weight_k <= 0.0:
             raise ValueError("deblur_sigma and deblur_weight_k must be > 0")
         if denoise_kernel_size < 3 or denoise_kernel_size % 2 == 0:
@@ -114,7 +124,8 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
         if measurement_long_side <= 0:
             raise ValueError("measurement_long_side must be > 0")
         self._measurement_long_side = measurement_long_side
-        self._blur_threshold = blur_laplacian_threshold
+        self._noise_sigma_threshold = gaussian_noise_sigma_threshold
+        self._blur_threshold = blur_sharpness_threshold
         self._deblur_sigma = deblur_sigma
         self._deblur_weight_k = deblur_weight_k
         self._denoise_kernel_size = denoise_kernel_size
@@ -131,8 +142,10 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
             return cv2.medianBlur(channel, self._denoise_kernel_size)
 
         measured_channel = self._downscale_for_measurement(float_channel)
-        laplacian_var = float(cv2.Laplacian(measured_channel, cv2.CV_32F).var())
-        if laplacian_var < self._blur_threshold:
+        if self._estimate_noise_sigma(measured_channel) >= self._noise_sigma_threshold:
+            return cv2.medianBlur(channel, self._denoise_kernel_size)
+
+        if self._measure_sharpness(measured_channel) < self._blur_threshold:
             blurred = cv2.GaussianBlur(
                 float_channel,
                 (5, 5),
@@ -145,6 +158,23 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
             )
             return ensure_uint8(sharpened)
         return channel.copy()
+
+    def _estimate_noise_sigma(self, measured_channel: np.ndarray) -> float:
+        if min(measured_channel.shape[:2]) < 3:
+            return 0.0
+        response = cv2.filter2D(
+            measured_channel,
+            cv2.CV_32F,
+            self._NOISE_KERNEL,
+            borderType=cv2.BORDER_REFLECT,
+        )[1:-1, 1:-1]
+        return float(
+            np.median(np.abs(response)) / (self._MAD_TO_SIGMA * self._NOISE_KERNEL_NORM)
+        )
+
+    def _measure_sharpness(self, measured_channel: np.ndarray) -> float:
+        laplacian_var = float(cv2.Laplacian(measured_channel, cv2.CV_32F).var())
+        return laplacian_var / max(float(measured_channel.var()), 1.0)
 
     def _downscale_for_measurement(self, float_channel: np.ndarray) -> np.ndarray:
         long_side = max(float_channel.shape[:2])

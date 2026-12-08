@@ -88,6 +88,21 @@ class DenoiseTests(unittest.TestCase):
 
 
 class ContrastTests(unittest.TestCase):
+    def test_clahe_skips_images_whose_dynamic_range_is_already_wide(self) -> None:
+        wide = np.full((64, 64), 40, dtype=np.uint8)
+        wide[:, 32:] = 230
+        narrow = np.full((64, 64), 90, dtype=np.uint8)
+        narrow[:, 32:] = 105
+        clahe = ClaheContrastPreprocessor(
+            clip_limit=2.0, tile_grid_size=(4, 4), skip_dynamic_range=100.0
+        )
+
+        np.testing.assert_array_equal(clahe.process(wide), wide)
+        self.assertFalse(np.array_equal(clahe.process(narrow), narrow))
+
+        with self.assertRaises(ValueError):
+            ClaheContrastPreprocessor(skip_dynamic_range=0.0)
+
     def test_histogram_equalization_and_clahe_expand_low_contrast_dynamic_range(
         self,
     ) -> None:
@@ -205,7 +220,7 @@ class RestorationTests(unittest.TestCase):
         clean = np.full((64, 160), 230, dtype=np.uint8)
         cv2.putText(clean, "TOEIC 675", (15, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 25, 2)
         blurred = cv2.GaussianBlur(clean, (7, 7), 1.8)
-        restorer = AdaptiveBlurSharpnessPreprocessor(blur_laplacian_threshold=200.0)
+        restorer = AdaptiveBlurSharpnessPreprocessor(blur_sharpness_threshold=0.2)
         restored = restorer.process(blurred)
 
         blur_lap = float(cv2.Laplacian(blurred, cv2.CV_32F).var())
@@ -223,7 +238,7 @@ class RestorationTests(unittest.TestCase):
             crisp, "079206016519", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.7, 20, 1
         )
         preserved = AdaptiveBlurSharpnessPreprocessor(
-            blur_laplacian_threshold=100.0
+            blur_sharpness_threshold=0.2
         ).process(crisp)
         np.testing.assert_array_equal(preserved, crisp)
 
@@ -236,7 +251,7 @@ class RestorationTests(unittest.TestCase):
             crisp, None, fx=4.0, fy=4.0, interpolation=cv2.INTER_CUBIC
         )
         restorer = AdaptiveBlurSharpnessPreprocessor(
-            blur_laplacian_threshold=60.0, measurement_long_side=160
+            blur_sharpness_threshold=1.0, measurement_long_side=160
         )
 
         np.testing.assert_array_equal(restorer.process(crisp), crisp)
@@ -244,6 +259,37 @@ class RestorationTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             AdaptiveBlurSharpnessPreprocessor(measurement_long_side=0)
+
+    def test_adaptive_blur_sharpness_decision_is_contrast_invariant(self) -> None:
+        crisp = np.full((64, 160), 235, dtype=np.uint8)
+        cv2.putText(
+            crisp, "079206016519", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.7, 20, 1
+        )
+        low_contrast = (crisp.astype(np.float32) * 0.5 + 10.0).astype(np.uint8)
+        restorer = AdaptiveBlurSharpnessPreprocessor(blur_sharpness_threshold=1.0)
+
+        np.testing.assert_array_equal(restorer.process(crisp), crisp)
+        np.testing.assert_array_equal(restorer.process(low_contrast), low_contrast)
+
+    def test_adaptive_restore_suppresses_gaussian_noise_but_keeps_clean_text(
+        self,
+    ) -> None:
+        clean = np.full((96, 256), 235, dtype=np.uint8)
+        cv2.putText(
+            clean, "TOEIC 675 HCMUTE", (8, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 25, 2
+        )
+        noise = np.random.default_rng(7).normal(0.0, 18.0, clean.shape)
+        noisy = np.clip(clean.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        restorer = AdaptiveBlurSharpnessPreprocessor()
+
+        np.testing.assert_array_equal(restorer.process(clean), clean)
+        denoised = restorer.process(noisy)
+        error_before = float(np.mean(np.abs(noisy.astype(np.float32) - clean)))
+        error_after = float(np.mean(np.abs(denoised.astype(np.float32) - clean)))
+        self.assertLess(error_after, 0.6 * error_before)
+
+        with self.assertRaises(ValueError):
+            AdaptiveBlurSharpnessPreprocessor(gaussian_noise_sigma_threshold=0.0)
 
 
 class BinarizationAndMorphologyTests(unittest.TestCase):

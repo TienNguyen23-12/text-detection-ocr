@@ -10,9 +10,12 @@ def build_default_dip_preprocessors() -> list[BasePreprocessor]:
     return [
         DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
         AdaptiveBlurSharpnessPreprocessor(
-            blur_laplacian_threshold=160.0,
+            blur_sharpness_threshold=0.2,
             deblur_sigma=1.0,
             deblur_weight_k=0.85,
+            gaussian_noise_sigma_threshold=2.0,
         ),
-        ClaheContrastPreprocessor(clip_limit=1.5, tile_grid_size=(8, 8)),
+        ClaheContrastPreprocessor(
+            clip_limit=1.5, tile_grid_size=(8, 8), skip_dynamic_range=100.0
+        ),
     ]
