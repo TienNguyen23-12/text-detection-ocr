@@ -185,6 +185,83 @@ class ICDAR2015DatasetLoaderTests(unittest.TestCase):
             )
             self.assertFalse(funsd_sample.annotations[2].legible)
 
+    def test_load_from_root_supports_cord_train_layout_with_quad_words(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image_dir = root / "train" / "image"
+            json_dir = root / "train" / "json"
+            image_dir.mkdir(parents=True)
+            json_dir.mkdir(parents=True)
+            cv2.imwrite(
+                str(image_dir / "receipt_00000.png"),
+                np.full((120, 200, 3), 250, dtype=np.uint8),
+            )
+            payload = {
+                "valid_line": [
+                    {
+                        "words": [
+                            {
+                                "quad": {
+                                    "x1": 10,
+                                    "y1": 10,
+                                    "x2": 60,
+                                    "y2": 10,
+                                    "x3": 60,
+                                    "y3": 24,
+                                    "x4": 10,
+                                    "y4": 24,
+                                },
+                                "text": "TOTAL",
+                            },
+                            {
+                                "quad": {
+                                    "x1": 70,
+                                    "y1": 10,
+                                    "x2": 70,
+                                    "y2": 10,
+                                    "x3": 70,
+                                    "y3": 10,
+                                    "x4": 70,
+                                    "y4": 10,
+                                },
+                                "text": "DEGENERATE",
+                            },
+                        ]
+                    },
+                    {
+                        "words": [
+                            {
+                                "quad": {
+                                    "x1": 10,
+                                    "y1": 40,
+                                    "x2": 90,
+                                    "y2": 40,
+                                    "x3": 90,
+                                    "y3": 56,
+                                    "x4": 10,
+                                    "y4": 56,
+                                },
+                                "text": "50,000",
+                            }
+                        ]
+                    },
+                ]
+            }
+            (json_dir / "receipt_00000.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+
+            samples = ICDAR2015DatasetLoader().load_from_root(
+                root, source="cord", dataset_format="cord"
+            )
+
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(samples[0].source, "cord")
+            self.assertEqual(
+                [ann.transcription for ann in samples[0].annotations],
+                ["TOTAL", "50,000"],
+            )
+
     def test_load_from_root_supports_textocr_json_manifest_and_max_samples(
         self,
     ) -> None:
