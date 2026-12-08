@@ -101,6 +101,7 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
         denoise_kernel_size: int = 3,
         impulse_diff_threshold: float = 40.0,
         impulse_ratio_threshold: float = 0.003,
+        measurement_long_side: int = 1000,
     ) -> None:
         if blur_laplacian_threshold <= 0.0:
             raise ValueError("blur_laplacian_threshold must be > 0")
@@ -110,6 +111,9 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
             raise ValueError("denoise_kernel_size must be an odd integer >= 3")
         if impulse_diff_threshold <= 0.0 or not 0.0 <= impulse_ratio_threshold <= 1.0:
             raise ValueError("invalid impulse noise threshold parameters")
+        if measurement_long_side <= 0:
+            raise ValueError("measurement_long_side must be > 0")
+        self._measurement_long_side = measurement_long_side
         self._blur_threshold = blur_laplacian_threshold
         self._deblur_sigma = deblur_sigma
         self._deblur_weight_k = deblur_weight_k
@@ -126,7 +130,8 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
         if self._has_isolated_impulse_noise(float_channel):
             return cv2.medianBlur(channel, self._denoise_kernel_size)
 
-        laplacian_var = float(cv2.Laplacian(float_channel, cv2.CV_32F).var())
+        measured_channel = self._downscale_for_measurement(float_channel)
+        laplacian_var = float(cv2.Laplacian(measured_channel, cv2.CV_32F).var())
         if laplacian_var < self._blur_threshold:
             blurred = cv2.GaussianBlur(
                 float_channel,
@@ -140,6 +145,15 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
             )
             return ensure_uint8(sharpened)
         return channel.copy()
+
+    def _downscale_for_measurement(self, float_channel: np.ndarray) -> np.ndarray:
+        long_side = max(float_channel.shape[:2])
+        if long_side <= self._measurement_long_side:
+            return float_channel
+        scale = self._measurement_long_side / long_side
+        return cv2.resize(
+            float_channel, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
+        )
 
     def _has_isolated_impulse_noise(self, float_channel: np.ndarray) -> bool:
         height, width = float_channel.shape[:2]

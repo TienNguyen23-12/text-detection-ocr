@@ -62,6 +62,7 @@ class PipelineResult:
     detections: list[RecognizedText]
     artifacts: list[PipelineStageArtifact]
     elapsed_ms: float
+    source_to_preprocessed: np.ndarray | None = None
 
 
 @dataclass(frozen=True)

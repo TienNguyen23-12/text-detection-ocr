@@ -1,7 +1,12 @@
 import cv2
 import numpy as np
 
-from src.core.image_utils import ensure_uint8, to_grayscale, validate_image
+from src.core.image_utils import (
+    ensure_uint8,
+    to_grayscale,
+    to_homogeneous,
+    validate_image,
+)
 from src.core.interfaces import BasePreprocessor
 
 
@@ -17,10 +22,15 @@ class DeskewPreprocessor(BasePreprocessor):
         return "deskew"
 
     def process(self, image: np.ndarray) -> np.ndarray:
+        return self.process_with_transform(image)[0]
+
+    def process_with_transform(
+        self, image: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         validate_image(image)
         angle = self.estimate_skew_angle(image)
         if abs(angle) < self._min_angle_deg or abs(angle) > self._max_angle_deg:
-            return ensure_uint8(image).copy()
+            return ensure_uint8(image).copy(), None
 
         height, width = image.shape[:2]
         center = (width / 2.0, height / 2.0)
@@ -32,7 +42,7 @@ class DeskewPreprocessor(BasePreprocessor):
             flags=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_REPLICATE,
         )
-        return ensure_uint8(rotated)
+        return ensure_uint8(rotated), to_homogeneous(rotation_matrix)
 
     def estimate_skew_angle(self, image: np.ndarray) -> float:
         gray = to_grayscale(image)

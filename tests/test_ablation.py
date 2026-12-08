@@ -9,7 +9,9 @@ import numpy as np
 from src.core.interfaces import BaseEvaluator, BaseTextDetector, BaseTextRecognizer
 from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
 from src.evaluation.ablation import AblationExperimentResult, AblationRunner
+from src.evaluation.metrics import OCREvaluator
 from src.preprocessing import ClaheContrastPreprocessor, MedianDenoisePreprocessor
+from tests.test_core import ShiftPreprocessor
 
 
 class StubTextDetector(BaseTextDetector):
@@ -149,6 +151,41 @@ class AblationRunnerTests(unittest.TestCase):
         self.assertEqual(len(results), len(expected_conditions) * len(custom_configs))
         self.assertEqual({item.condition_name for item in results}, expected_conditions)
         self.assertTrue(all(item.experiment_type == "robustness" for item in results))
+
+    def test_ablation_scores_boxes_in_source_frame_after_geometry_steps(self) -> None:
+        class ShiftedDetector(BaseTextDetector):
+            @property
+            def name(self) -> str:
+                return "shifted_detector"
+
+            def detect(self, image: np.ndarray) -> list[BoundingBox]:
+                return [BoundingBox(x_min=15, y_min=10, x_max=155, y_max=54)]
+
+        runner = AblationRunner(
+            detector=ShiftedDetector(),
+            recognizer=StubTextRecognizer(),
+            evaluator=OCREvaluator(iou_threshold=0.5),
+        )
+        images, ground_truths = self._create_sample_batch()
+
+        results = runner.run_ablation(
+            images, ground_truths, configs={"shift": [ShiftPreprocessor(5)]}
+        )
+
+        self.assertAlmostEqual(results[0].metrics.f1_score, 1.0)
+
+    def test_default_rotation_geometry_matches_rotated_degradation(self) -> None:
+        runner = self._create_runner()
+        image = np.full((120, 200, 3), 255, dtype=np.uint8)
+        image[29:35, 149:155] = 0
+
+        rotated = runner.build_default_degradations()["rotated"](image)
+        transform = runner.build_default_degradation_geometries()["rotated"](
+            image.shape[:2]
+        )
+        mapped = transform @ np.array([152.0, 32.0, 1.0])
+
+        self.assertLess(int(rotated[round(mapped[1]), round(mapped[0]), 0]), 128)
 
     def test_export_csv_writes_expected_headers_and_rows(self) -> None:
         runner = self._create_runner()

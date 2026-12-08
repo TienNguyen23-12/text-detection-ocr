@@ -1,18 +1,22 @@
 import unittest
 
+import cv2
 import numpy as np
 
 from src.core.image_utils import (
     bgr_to_hsi,
     bgr_to_rgb,
+    compose_transforms,
     crop_bounding_box,
     draw_ocr_overlay,
     ensure_bgr,
     ensure_uint8,
     hsi_to_bgr,
+    map_detections_to_source_frame,
     sort_boxes_reading_order,
     to_float32,
     to_grayscale,
+    to_homogeneous,
 )
 from src.core.interfaces import (
     BaseEvaluator,
@@ -37,6 +41,30 @@ class InvertPreprocessor(BasePreprocessor):
     def process(self, image: np.ndarray) -> np.ndarray:
         float_image = to_float32(image)
         return ensure_uint8(255.0 - float_image)
+
+
+class ShiftPreprocessor(BasePreprocessor):
+    def __init__(self, shift_x: int) -> None:
+        self._shift_x = shift_x
+
+    @property
+    def name(self) -> str:
+        return "shift"
+
+    def process(self, image: np.ndarray) -> np.ndarray:
+        return self.process_with_transform(image)[0]
+
+    def process_with_transform(
+        self, image: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        matrix = np.array(
+            [[1.0, 0.0, float(self._shift_x)], [0.0, 1.0, 0.0]], dtype=np.float64
+        )
+        height, width = image.shape[:2]
+        shifted = cv2.warpAffine(
+            image, matrix, (width, height), borderMode=cv2.BORDER_REPLICATE
+        )
+        return shifted, to_homogeneous(matrix)
 
 
 class StubDetector(BaseTextDetector):
@@ -206,6 +234,69 @@ class ImageUtilsTests(unittest.TestCase):
         )
 
 
+class FrameTransformTests(unittest.TestCase):
+    def test_compose_transforms_chains_in_application_order_and_skips_none(
+        self,
+    ) -> None:
+        first = to_homogeneous(np.array([[1.0, 0.0, 5.0], [0.0, 1.0, 0.0]]))
+        second = to_homogeneous(np.array([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0]]))
+
+        self.assertIsNone(compose_transforms(None, None))
+        np.testing.assert_allclose(compose_transforms(first, None), first)
+        np.testing.assert_allclose(compose_transforms(None, second), second)
+        np.testing.assert_allclose(
+            compose_transforms(first, second) @ np.array([1.0, 1.0, 1.0]),
+            np.array([12.0, 2.0, 1.0]),
+        )
+
+    def test_map_detections_to_source_frame_inverts_translation_and_clips(
+        self,
+    ) -> None:
+        transform = to_homogeneous(np.array([[1.0, 0.0, 10.0], [0.0, 1.0, 5.0]]))
+        detections = [
+            RecognizedText(
+                box=BoundingBox(x_min=30, y_min=25, x_max=70, y_max=45),
+                text="A",
+                confidence=0.9,
+            ),
+            RecognizedText(
+                box=BoundingBox(x_min=0, y_min=0, x_max=8, y_max=4),
+                text="OUT",
+                confidence=0.8,
+            ),
+        ]
+
+        mapped = map_detections_to_source_frame(detections, transform, (100, 80))
+
+        self.assertEqual([item.text for item in mapped], ["A"])
+        self.assertEqual(mapped[0].box.as_xyxy(), (20, 20, 60, 40))
+        self.assertAlmostEqual(mapped[0].confidence, 0.9)
+        self.assertEqual(
+            map_detections_to_source_frame(detections, None, (100, 80)), detections
+        )
+
+    def test_map_detections_to_source_frame_inverts_quarter_turn_rotation(
+        self,
+    ) -> None:
+        forward = to_homogeneous(cv2.getRotationMatrix2D((100.0, 100.0), 90.0, 1.0))
+        source_box = BoundingBox(x_min=40, y_min=30, x_max=120, y_max=50)
+        corners = np.array(
+            [[40.0, 30.0, 1.0], [120.0, 30.0, 1.0], [120.0, 50.0, 1.0]]
+        ).T
+        rotated = (forward @ corners)[:2]
+        rotated_box = BoundingBox(
+            x_min=round(float(rotated[0].min())),
+            y_min=round(float(rotated[1].min())),
+            x_max=round(float(rotated[0].max())),
+            y_max=round(float(rotated[1].max())),
+        )
+        detection = RecognizedText(box=rotated_box, text="R", confidence=1.0)
+
+        mapped = map_detections_to_source_frame([detection], forward, (200, 200))
+
+        self.assertEqual(mapped[0].box.as_xyxy(), source_box.as_xyxy())
+
+
 class CoreContractsAndPipelineTests(unittest.TestCase):
     def test_bounding_box_validation_and_derived_properties(self) -> None:
         box = BoundingBox(x_min=10, y_min=20, x_max=50, y_max=40, confidence=0.88)
@@ -298,6 +389,35 @@ class CoreContractsAndPipelineTests(unittest.TestCase):
         result = pipeline.run(image)
         self.assertEqual(int(result.preprocessed_image[0, 0, 0]), 160)
         self.assertEqual(result.detections[0].text, "VAL_110")
+
+    def test_pipeline_composes_geometry_transforms_from_preprocessors(self) -> None:
+        image = np.full((60, 80, 3), 100, dtype=np.uint8)
+        expected = to_homogeneous(np.array([[1.0, 0.0, 12.0], [0.0, 1.0, 0.0]]))
+
+        for skip_stages in ((), ("invert",)):
+            pipeline = TextDetectionOCRPipeline(
+                preprocessors=[
+                    ShiftPreprocessor(5),
+                    InvertPreprocessor(),
+                    ShiftPreprocessor(7),
+                ],
+                detector=EmptyDetector(),
+                recognizer=StubRecognizer(),
+                ocr_skip_stages=skip_stages,
+            )
+            result = pipeline.run(image)
+            np.testing.assert_allclose(result.source_to_preprocessed, expected)
+
+    def test_pipeline_reports_no_transform_without_geometric_preprocessors(
+        self,
+    ) -> None:
+        pipeline = TextDetectionOCRPipeline(
+            preprocessors=[InvertPreprocessor()],
+            detector=EmptyDetector(),
+            recognizer=StubRecognizer(),
+        )
+        result = pipeline.run(np.full((40, 40, 3), 100, dtype=np.uint8))
+        self.assertIsNone(result.source_to_preprocessed)
 
 
 if __name__ == "__main__":

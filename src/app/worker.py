@@ -29,10 +29,9 @@ from src.pipeline.feedback_sync import (
     KernelStatusResult,
 )
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
-from src.preprocessing import (
-    AdaptiveBlurSharpnessPreprocessor,
-    ClaheContrastPreprocessor,
-    DeskewPreprocessor,
+from src.preprocessing.presets import (
+    DEFAULT_OCR_SKIP_STAGES,
+    build_default_dip_preprocessors,
 )
 from src.recognition import (
     CharacterCNNRecognizer,
@@ -209,15 +208,7 @@ class PipelineFactory:
         return None
 
     def build_dip_preprocessors(self) -> list[BasePreprocessor]:
-        return [
-            DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
-            AdaptiveBlurSharpnessPreprocessor(
-                blur_laplacian_threshold=160.0,
-                deblur_sigma=1.0,
-                deblur_weight_k=0.85,
-            ),
-            ClaheContrastPreprocessor(clip_limit=1.5, tile_grid_size=(8, 8)),
-        ]
+        return build_default_dip_preprocessors()
 
     def build_roi_preprocessors(self) -> list[BasePreprocessor]:
         return []
@@ -344,7 +335,7 @@ class PipelineFactory:
             roi_padding_x=6,
             roi_padding_y=2,
             overlay_label_mode=overlay_label_mode,
-            ocr_skip_stages=("adaptive_restore", "clahe") if preset.uses_dip else (),
+            ocr_skip_stages=DEFAULT_OCR_SKIP_STAGES if preset.uses_dip else (),
         )
 
 

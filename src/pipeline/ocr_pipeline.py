@@ -4,6 +4,7 @@ from time import perf_counter
 import numpy as np
 
 from src.core.image_utils import (
+    compose_transforms,
     crop_bounding_box,
     draw_ocr_overlay,
     sort_boxes_reading_order,
@@ -46,8 +47,8 @@ class TextDetectionOCRPipeline:
         started_at = perf_counter()
         artifacts: list[PipelineStageArtifact] = []
 
-        preprocessed, ocr_source = self._apply_preprocessors_with_ocr_source(
-            image, artifacts
+        preprocessed, ocr_source, source_transform = (
+            self._apply_preprocessors_with_ocr_source(image, artifacts)
         )
         boxes = sort_boxes_reading_order(self._detector.detect(preprocessed))
         recognitions = self._recognize_boxes(ocr_source, boxes, artifacts)
@@ -70,24 +71,27 @@ class TextDetectionOCRPipeline:
             detections=recognitions,
             artifacts=artifacts,
             elapsed_ms=elapsed_ms,
+            source_to_preprocessed=source_transform,
         )
 
     def _apply_preprocessors_with_ocr_source(
         self,
         image: np.ndarray,
         artifacts: list[PipelineStageArtifact],
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         if not self._ocr_skip_stages:
-            preprocessed = self._apply_preprocessors(
+            preprocessed, transform = self._apply_preprocessors(
                 image, self._preprocessors, "preprocess", artifacts
             )
-            return preprocessed, preprocessed
+            return preprocessed, preprocessed, transform
 
         current = image.copy()
         ocr_source = image.copy()
+        transform: np.ndarray | None = None
         skipped_any = False
         for step in self._preprocessors:
-            current = step.process(current)
+            current, step_transform = step.process_with_transform(current)
+            transform = compose_transforms(transform, step_transform)
             artifacts.append(
                 PipelineStageArtifact(
                     stage_name=f"preprocess:{step.name}",
@@ -100,7 +104,7 @@ class TextDetectionOCRPipeline:
                 ocr_source = step.process(ocr_source)
             else:
                 ocr_source = current.copy()
-        return current, ocr_source
+        return current, ocr_source, transform
 
     def _apply_preprocessors(
         self,
@@ -108,17 +112,19 @@ class TextDetectionOCRPipeline:
         steps: list[BasePreprocessor],
         prefix: str,
         artifacts: list[PipelineStageArtifact],
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         current = image.copy()
+        transform: np.ndarray | None = None
         for step in steps:
-            current = step.process(current)
+            current, step_transform = step.process_with_transform(current)
+            transform = compose_transforms(transform, step_transform)
             artifacts.append(
                 PipelineStageArtifact(
                     stage_name=f"{prefix}:{step.name}",
                     image=current.copy(),
                 )
             )
-        return current
+        return current, transform
 
     def _recognize_boxes(
         self,
@@ -166,7 +172,7 @@ class TextDetectionOCRPipeline:
         if roi is None:
             return (None, [])
         roi_artifacts: list[PipelineStageArtifact] = []
-        processed_roi = self._apply_preprocessors(
+        processed_roi, _ = self._apply_preprocessors(
             roi, self._roi_preprocessors, f"roi_{index}", roi_artifacts
         )
         text, confidence = self._recognizer.recognize(processed_roi)

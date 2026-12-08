@@ -8,7 +8,11 @@ from typing import ClassVar
 import cv2
 import numpy as np
 
-from src.core.image_utils import validate_image
+from src.core.image_utils import (
+    compose_transforms,
+    map_detections_to_source_frame,
+    validate_image,
+)
 from src.core.interfaces import (
     BaseEvaluator,
     BasePreprocessor,
@@ -28,6 +32,7 @@ from src.preprocessing import (
 )
 
 DegradationFn = Callable[[np.ndarray], np.ndarray]
+GeometryFn = Callable[[tuple[int, int]], np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,7 @@ class AblationExperimentResult:
 
 
 class AblationRunner:
+    _ROTATION_DEGRADATION_DEG: ClassVar[float] = 8.0
     _CSV_HEADERS: ClassVar[tuple[str, ...]] = (
         "experiment_type",
         "variant_name",
@@ -139,7 +145,16 @@ class AblationRunner:
                 alpha=0.55,
                 beta=-25.0,
             ),
-            "rotated": lambda image: self._augmentor.rotate(image, angle_deg=8.0),
+            "rotated": lambda image: self._augmentor.rotate(
+                image, angle_deg=self._ROTATION_DEGRADATION_DEG
+            ),
+        }
+
+    def build_default_degradation_geometries(self) -> dict[str, GeometryFn]:
+        return {
+            "rotated": lambda image_shape: self._augmentor.rotation_transform(
+                image_shape, self._ROTATION_DEGRADATION_DEG
+            ),
         }
 
     def run_ablation(
@@ -173,6 +188,7 @@ class AblationRunner:
         configs: dict[str, list[BasePreprocessor]] | None = None,
         degradations: dict[str, DegradationFn] | None = None,
         seed: int = 42,
+        geometries: dict[str, GeometryFn] | None = None,
     ) -> list[AblationExperimentResult]:
         self._validate_inputs(images, ground_truths)
         active_configs = (
@@ -183,10 +199,20 @@ class AblationRunner:
             if degradations is None
             else degradations
         )
+        active_geometries = (
+            self.build_default_degradation_geometries()
+            if geometries is None and degradations is None
+            else dict(geometries or {})
+        )
 
         results: list[AblationExperimentResult] = []
         for condition_name, transform in active_degradations.items():
             degraded_images = [transform(image) for image in images]
+            geometry = active_geometries.get(condition_name)
+            degradation_transforms = [
+                None if geometry is None else geometry(image.shape[:2])
+                for image in images
+            ]
             for variant_name, preprocessors in active_configs.items():
                 results.append(
                     self._evaluate_variant(
@@ -196,6 +222,7 @@ class AblationRunner:
                         preprocessors=preprocessors,
                         images=degraded_images,
                         ground_truths=ground_truths,
+                        degradation_transforms=degradation_transforms,
                     )
                 )
         return results
@@ -254,6 +281,7 @@ class AblationRunner:
         preprocessors: list[BasePreprocessor],
         images: list[np.ndarray],
         ground_truths: list[list[RecognizedText]],
+        degradation_transforms: list[np.ndarray | None] | None = None,
     ) -> AblationExperimentResult:
         pipeline = TextDetectionOCRPipeline(
             preprocessors=preprocessors,
@@ -264,9 +292,23 @@ class AblationRunner:
         )
         predictions: list[list[RecognizedText]] = []
         latencies_ms: list[float] = []
-        for image in images:
+        for index, image in enumerate(images):
             result = pipeline.run(image)
-            predictions.append(result.detections)
+            degradation_transform = (
+                None
+                if degradation_transforms is None
+                else degradation_transforms[index]
+            )
+            source_transform = compose_transforms(
+                degradation_transform, result.source_to_preprocessed
+            )
+            predictions.append(
+                map_detections_to_source_frame(
+                    result.detections,
+                    source_transform,
+                    (image.shape[1], image.shape[0]),
+                )
+            )
             latencies_ms.append(result.elapsed_ms)
 
         metrics = self._evaluator.evaluate(predictions, ground_truths, latencies_ms)

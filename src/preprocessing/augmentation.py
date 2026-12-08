@@ -1,7 +1,12 @@
 import cv2
 import numpy as np
 
-from src.core.image_utils import ensure_uint8, to_float32, validate_image
+from src.core.image_utils import (
+    ensure_uint8,
+    to_float32,
+    to_homogeneous,
+    validate_image,
+)
 
 
 class DocumentAugmentor:
@@ -60,11 +65,18 @@ class DocumentAugmentor:
         adjusted = to_float32(image) * alpha + beta
         return ensure_uint8(adjusted)
 
+    def rotation_transform(
+        self, image_shape: tuple[int, int], angle_deg: float
+    ) -> np.ndarray:
+        height, width = image_shape
+        matrix = cv2.getRotationMatrix2D((width / 2.0, height / 2.0), angle_deg, 1.0)
+        return to_homogeneous(matrix)
+
     def rotate(self, image: np.ndarray, angle_deg: float) -> np.ndarray:
         validate_image(image)
         uint8_image = ensure_uint8(image)
         height, width = uint8_image.shape[:2]
-        matrix = cv2.getRotationMatrix2D((width / 2.0, height / 2.0), angle_deg, 1.0)
+        matrix = self.rotation_transform((height, width), angle_deg)[:2]
         rotated = cv2.warpAffine(
             uint8_image,
             matrix,

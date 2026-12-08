@@ -22,6 +22,10 @@ from src.preprocessing.denoise import (
     MedianDenoisePreprocessor,
 )
 from src.preprocessing.geometry import DeskewPreprocessor
+from src.preprocessing.presets import (
+    DEFAULT_OCR_SKIP_STAGES,
+    build_default_dip_preprocessors,
+)
 from src.preprocessing.restoration import (
     AdaptiveBlurSharpnessPreprocessor,
     WienerDeblurPreprocessor,
@@ -223,6 +227,24 @@ class RestorationTests(unittest.TestCase):
         ).process(crisp)
         np.testing.assert_array_equal(preserved, crisp)
 
+    def test_adaptive_blur_sharpness_decision_is_resolution_invariant(self) -> None:
+        crisp = np.full((64, 160), 235, dtype=np.uint8)
+        cv2.putText(
+            crisp, "079206016519", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.7, 20, 1
+        )
+        upscaled = cv2.resize(
+            crisp, None, fx=4.0, fy=4.0, interpolation=cv2.INTER_CUBIC
+        )
+        restorer = AdaptiveBlurSharpnessPreprocessor(
+            blur_laplacian_threshold=60.0, measurement_long_side=160
+        )
+
+        np.testing.assert_array_equal(restorer.process(crisp), crisp)
+        np.testing.assert_array_equal(restorer.process(upscaled), upscaled)
+
+        with self.assertRaises(ValueError):
+            AdaptiveBlurSharpnessPreprocessor(measurement_long_side=0)
+
 
 class BinarizationAndMorphologyTests(unittest.TestCase):
     def test_otsu_and_adaptive_produce_binary_uint8_masks(self) -> None:
@@ -297,6 +319,52 @@ class GeometryTests(unittest.TestCase):
 
         corrected = deskewer.process(tilted)
         self.assertLess(abs(deskewer.estimate_skew_angle(corrected)), 1.5)
+
+    def test_deskew_transform_maps_source_pixels_onto_corrected_text(self) -> None:
+        canvas = np.full((200, 400), 255, dtype=np.uint8)
+        cv2.putText(
+            canvas,
+            "HCMUTE TEXT OCR DIP",
+            (20, 110),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.1,
+            0,
+            3,
+        )
+        matrix = cv2.getRotationMatrix2D((200, 100), 9.0, 1.0)
+        skewed = cv2.warpAffine(canvas, matrix, (400, 200), borderValue=255)
+        deskewer = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
+
+        corrected, transform = deskewer.process_with_transform(skewed)
+
+        self.assertIsNotNone(transform)
+        self.assertEqual(transform.shape, (3, 3))
+        np.testing.assert_array_equal(corrected, deskewer.process(skewed))
+        ys, xs = np.nonzero(skewed < 100)
+        points = np.stack([xs, ys, np.ones_like(xs)]).astype(np.float64)
+        mapped = transform @ points
+        map_x = np.round(mapped[0]).astype(int)
+        map_y = np.round(mapped[1]).astype(int)
+        inside = (map_x >= 0) & (map_x < 400) & (map_y >= 0) & (map_y < 200)
+        dark_ratio = float(np.mean(corrected[map_y[inside], map_x[inside]] < 160))
+        self.assertGreater(dark_ratio, 0.9)
+
+    def test_deskew_transform_is_none_when_image_is_left_unrotated(self) -> None:
+        blank = np.full((40, 40), 255, dtype=np.uint8)
+        corrected, transform = DeskewPreprocessor().process_with_transform(blank)
+
+        self.assertIsNone(transform)
+        np.testing.assert_array_equal(corrected, blank)
+
+
+class DipPresetTests(unittest.TestCase):
+    def test_default_dip_chain_orders_geometry_first_and_skip_stages_exist(
+        self,
+    ) -> None:
+        names = [step.name for step in build_default_dip_preprocessors()]
+
+        self.assertEqual(names, ["deskew", "adaptive_restore", "clahe"])
+        self.assertTrue(set(DEFAULT_OCR_SKIP_STAGES).issubset(names))
 
 
 if __name__ == "__main__":

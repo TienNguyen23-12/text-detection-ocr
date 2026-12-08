@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.core.image_utils import draw_ocr_overlay
+from src.core.image_utils import draw_ocr_overlay, map_detections_to_source_frame
 from src.core.interfaces import BasePreprocessor
 from src.core.models import EvaluationMetrics, RecognizedText
 from src.detection import ClassicalMorphologyTextDetector, OpenCVEastTextDetector
@@ -14,11 +14,9 @@ from src.evaluation.dataset import DatasetSample, ICDAR2015DatasetLoader
 from src.evaluation.metrics import OCREvaluator
 from src.pipeline.config_loader import load_merged_config
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
-from src.preprocessing import (
-    ClaheContrastPreprocessor,
-    DeskewPreprocessor,
-    GaussianDenoisePreprocessor,
-    HomomorphicIlluminationPreprocessor,
+from src.preprocessing.presets import (
+    DEFAULT_OCR_SKIP_STAGES,
+    build_default_dip_preprocessors,
 )
 from src.recognition import TesseractTextRecognizer, resolve_ocr_language
 
@@ -61,11 +59,6 @@ def build_default_benchmark_pipelines(
         tesseract_cmd=tesseract_cmd,
         disable_dawg=True,
     )
-    dip_preprocessors = [
-        GaussianDenoisePreprocessor(sigma=1.0),
-        ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
-        DeskewPreprocessor(),
-    ]
     roi_enhancers: list[BasePreprocessor] = []
 
     pipelines: dict[str, TextDetectionOCRPipeline] = {
@@ -75,11 +68,12 @@ def build_default_benchmark_pipelines(
             recognizer=recognizer,
         ),
         "2_dip_classical": TextDetectionOCRPipeline(
-            preprocessors=dip_preprocessors,
+            preprocessors=build_default_dip_preprocessors(),
             detector=ClassicalMorphologyTextDetector(),
             recognizer=recognizer,
             roi_padding_x=6,
             roi_padding_y=4,
+            ocr_skip_stages=DEFAULT_OCR_SKIP_STAGES,
         ),
     }
 
@@ -99,14 +93,7 @@ def build_default_benchmark_pipelines(
             suppress_border_lines=True,
         )
         pipelines["3_dip_hybrid_cnn"] = TextDetectionOCRPipeline(
-            preprocessors=[
-                GaussianDenoisePreprocessor(sigma=1.0),
-                HomomorphicIlluminationPreprocessor(
-                    gamma_low=0.5, gamma_high=1.5, cutoff=30.0
-                ),
-                ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
-                DeskewPreprocessor(),
-            ],
+            preprocessors=build_default_dip_preprocessors(),
             detector=HybridCNNTextDetector(
                 proposal_detector=proposal_detector,
                 weights_path=cnn_weights_path,
@@ -116,19 +103,18 @@ def build_default_benchmark_pipelines(
             roi_preprocessors=roi_enhancers,
             roi_padding_x=6,
             roi_padding_y=4,
+            ocr_skip_stages=DEFAULT_OCR_SKIP_STAGES,
         )
 
     if east_model_path is not None and Path(east_model_path).is_file():
         pipelines["4_dip_east_pretrained"] = TextDetectionOCRPipeline(
-            preprocessors=[
-                GaussianDenoisePreprocessor(sigma=1.0),
-                ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8)),
-            ],
+            preprocessors=build_default_dip_preprocessors(),
             detector=OpenCVEastTextDetector(model_path=east_model_path),
             recognizer=recognizer,
             roi_preprocessors=roi_enhancers,
             roi_padding_x=6,
             roi_padding_y=4,
+            ocr_skip_stages=DEFAULT_OCR_SKIP_STAGES,
         )
 
     return pipelines
@@ -171,11 +157,16 @@ class BenchmarkRunner:
                 )
             gt_items = self._sample_to_ground_truths(sample)
             result = pipeline.run(image)
+            detections = map_detections_to_source_frame(
+                result.detections,
+                result.source_to_preprocessed,
+                (image.shape[1], image.shape[0]),
+            )
 
             sample_metrics = self._evaluator.evaluate(
-                [result.detections], [gt_items], [result.elapsed_ms]
+                [detections], [gt_items], [result.elapsed_ms]
             )
-            all_predictions.append(result.detections)
+            all_predictions.append(detections)
             all_ground_truths.append(gt_items)
             latencies_ms.append(result.elapsed_ms)
             records.append(
@@ -187,9 +178,9 @@ class BenchmarkRunner:
                     word_accuracy=sample_metrics.word_accuracy,
                     character_error_rate=sample_metrics.character_error_rate,
                     elapsed_ms=result.elapsed_ms,
-                    prediction_count=len(result.detections),
+                    prediction_count=len(detections),
                     ground_truth_count=len(gt_items),
-                    predictions=result.detections,
+                    predictions=detections,
                     ground_truths=gt_items,
                 )
             )

@@ -263,3 +263,75 @@ def sort_boxes_reading_order(
     for row_boxes in rows:
         ordered.extend(sorted(row_boxes, key=lambda box: (box.x_min, box.y_min)))
     return ordered
+
+
+_BOX_SNAP_EPSILON = 1e-6
+
+
+def to_homogeneous(matrix: np.ndarray) -> np.ndarray:
+    homogeneous = np.eye(3, dtype=np.float64)
+    homogeneous[:2, :] = np.asarray(matrix, dtype=np.float64)
+    return homogeneous
+
+
+def compose_transforms(
+    first: np.ndarray | None,
+    second: np.ndarray | None,
+) -> np.ndarray | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return second @ first
+
+
+def map_detections_to_source_frame(
+    detections: list[RecognizedText],
+    transform: np.ndarray | None,
+    frame_size: tuple[int, int],
+) -> list[RecognizedText]:
+    if transform is None:
+        return list(detections)
+    inverse = np.linalg.inv(transform)
+    mapped: list[RecognizedText] = []
+    for detection in detections:
+        box = _map_box_through_transform(detection.box, inverse, frame_size)
+        if box is None:
+            continue
+        mapped.append(
+            RecognizedText(
+                box=box, text=detection.text, confidence=detection.confidence
+            )
+        )
+    return mapped
+
+
+def _map_box_through_transform(
+    box: BoundingBox,
+    matrix: np.ndarray,
+    frame_size: tuple[int, int],
+) -> BoundingBox | None:
+    frame_width, frame_height = frame_size
+    corners = np.array(
+        [
+            [box.x_min, box.y_min, 1.0],
+            [box.x_max, box.y_min, 1.0],
+            [box.x_max, box.y_max, 1.0],
+            [box.x_min, box.y_max, 1.0],
+        ],
+        dtype=np.float64,
+    ).T
+    mapped_x, mapped_y = (matrix @ corners)[:2]
+    x_min = max(0, int(np.floor(mapped_x.min() + _BOX_SNAP_EPSILON)))
+    y_min = max(0, int(np.floor(mapped_y.min() + _BOX_SNAP_EPSILON)))
+    x_max = min(frame_width, int(np.ceil(mapped_x.max() - _BOX_SNAP_EPSILON)))
+    y_max = min(frame_height, int(np.ceil(mapped_y.max() - _BOX_SNAP_EPSILON)))
+    if x_max <= x_min or y_max <= y_min:
+        return None
+    return BoundingBox(
+        x_min=x_min,
+        y_min=y_min,
+        x_max=x_max,
+        y_max=y_max,
+        confidence=box.confidence,
+    )

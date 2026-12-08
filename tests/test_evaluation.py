@@ -21,6 +21,11 @@ from src.evaluation.metrics import (
     levenshtein_distance,
 )
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
+from src.preprocessing.presets import (
+    DEFAULT_OCR_SKIP_STAGES,
+    build_default_dip_preprocessors,
+)
+from tests.test_core import ShiftPreprocessor
 
 
 class _StubDetector(BaseTextDetector):
@@ -207,3 +212,37 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("1_classical_baseline", pipelines)
         self.assertIn("2_dip_classical", pipelines)
         self.assertEqual(len(pipelines), 2)
+
+    def test_dip_benchmark_pipeline_uses_same_chain_as_demo_app(self) -> None:
+        pipeline = build_default_benchmark_pipelines()["2_dip_classical"]
+
+        self.assertEqual(
+            [step.name for step in pipeline._preprocessors],
+            [step.name for step in build_default_dip_preprocessors()],
+        )
+        self.assertEqual(pipeline._ocr_skip_stages, frozenset(DEFAULT_OCR_SKIP_STAGES))
+
+    def test_benchmark_scores_detections_in_source_frame_after_geometry_steps(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            gt_box = BoundingBox(x_min=15, y_min=20, x_max=95, y_max=55)
+            sample = _make_sample(
+                Path(tmp_dir),
+                "shifted",
+                [TextAnnotation(box=gt_box, transcription="HCMUTE", legible=True)],
+            )
+            shifted_box = BoundingBox(x_min=35, y_min=20, x_max=115, y_max=55)
+            pipeline = TextDetectionOCRPipeline(
+                preprocessors=[ShiftPreprocessor(20)],
+                detector=_StubDetector("shift_det", [shifted_box]),
+                recognizer=_StubRecognizer({0: ("HCMUTE", 0.9)}),
+            )
+
+            result = BenchmarkRunner(
+                evaluator=OCREvaluator(iou_threshold=0.5)
+            ).evaluate_pipeline("shifted", pipeline, [sample])
+
+            record = result.sample_records[0]
+            self.assertAlmostEqual(record.f1_score, 1.0)
+            self.assertEqual(record.predictions[0].box.as_xyxy(), gt_box.as_xyxy())
