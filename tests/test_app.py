@@ -164,6 +164,25 @@ class PipelineFactoryAndHelperTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             factory.build_pipeline("dip_opencv_east")
 
+    def test_only_classical_dip_preset_denoises_before_contrast(self) -> None:
+        factory = PipelineFactory()
+        classical = factory.build_pipeline("dip_classical")
+        east = factory.build_pipeline("dip_opencv_east", east_net=MockEastNet())
+
+        self.assertEqual(
+            [item.name for item in classical._preprocessors],
+            ["deskew", "adaptive_restore", "gaussian_7", "clahe"],
+        )
+        self.assertEqual(
+            [item.name for item in east._preprocessors],
+            ["deskew", "adaptive_restore", "clahe"],
+        )
+
+        noise = np.random.default_rng(0).integers(0, 256, (64, 96, 3), dtype=np.uint8)
+        enhanced, ocr_source = classical._apply_preprocessors_with_ocr_source(noise, [])
+        self.assertFalse(np.array_equal(enhanced, noise))
+        np.testing.assert_array_equal(ocr_source, noise)
+
     @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
     def test_build_hybrid_cnn_preset(self) -> None:
         factory = PipelineFactory()

@@ -33,6 +33,7 @@ from src.preprocessing import (
     AdaptiveBlurSharpnessPreprocessor,
     ClaheContrastPreprocessor,
     DeskewPreprocessor,
+    GaussianDenoisePreprocessor,
 )
 from src.recognition import (
     CharacterCNNRecognizer,
@@ -120,6 +121,7 @@ class PipelinePresetSpec:
     label: str
     uses_dip: bool
     detector_kind: str
+    denoise_before_contrast: bool = False
 
 
 class SafeRecognizerWrapper(BaseTextRecognizer):
@@ -166,6 +168,7 @@ class PipelineFactory:
             label="2. DIP + Cổ Điển (HSI-I + Canny + OCR)",
             uses_dip=True,
             detector_kind="classical_canny",
+            denoise_before_contrast=True,
         ),
         PipelinePresetSpec(
             key="dip_deep_cnn",
@@ -208,7 +211,13 @@ class PipelineFactory:
                 return candidate
         return None
 
-    def build_dip_preprocessors(self) -> list[BasePreprocessor]:
+    def build_dip_preprocessors(
+        self,
+        denoise_before_contrast: bool = False,
+    ) -> list[BasePreprocessor]:
+        denoisers = (
+            [GaussianDenoisePreprocessor(sigma=1.0)] if denoise_before_contrast else []
+        )
         return [
             DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
             AdaptiveBlurSharpnessPreprocessor(
@@ -216,6 +225,7 @@ class PipelineFactory:
                 deblur_sigma=1.0,
                 deblur_weight_k=0.85,
             ),
+            *denoisers,
             ClaheContrastPreprocessor(clip_limit=1.5, tile_grid_size=(8, 8)),
         ]
 
@@ -321,7 +331,11 @@ class PipelineFactory:
         if preset is None:
             raise ValueError(f"Unsupported preset_key: {preset_key}")
 
-        preprocessors = self.build_dip_preprocessors() if preset.uses_dip else []
+        preprocessors = (
+            self.build_dip_preprocessors(preset.denoise_before_contrast)
+            if preset.uses_dip
+            else []
+        )
         roi_preprocessors = self.build_roi_preprocessors() if preset.uses_dip else []
         detector = self.build_detector(
             detector_kind=preset.detector_kind,
@@ -344,7 +358,9 @@ class PipelineFactory:
             roi_padding_x=6,
             roi_padding_y=2,
             overlay_label_mode=overlay_label_mode,
-            ocr_skip_stages=("adaptive_restore", "clahe") if preset.uses_dip else (),
+            ocr_skip_stages=("adaptive_restore", "gaussian_7", "clahe")
+            if preset.uses_dip
+            else (),
         )
 
 
