@@ -34,6 +34,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         nms_threshold: float = 0.4,
         suppress_border_lines: bool = False,
         open_kernel_size: tuple[int, int] = (3, 3),
+        reference_long_side: int = 1200,
     ) -> None:
         if edge_method not in self._EDGE_METHODS:
             raise ValueError(f"Unsupported edge_method: {edge_method}")
@@ -53,6 +54,8 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             raise ValueError("nms_threshold must be in [0.0, 1.0]")
         if open_kernel_size[0] <= 0 or open_kernel_size[1] <= 0:
             raise ValueError("open_kernel_size dimensions must be > 0")
+        if reference_long_side <= 0:
+            raise ValueError("reference_long_side must be > 0")
 
         self._edge_method = edge_method
         self._canny_low = canny_low
@@ -68,6 +71,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         self._nms_threshold = nms_threshold
         self._suppress_border_lines = suppress_border_lines
         self._open_kernel_size = open_kernel_size
+        self._reference_long_side = reference_long_side
 
     @property
     def name(self) -> str:
@@ -78,6 +82,42 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         if float(np.ptp(gray)) < 1e-6:
             return []
 
+        working_gray = self._shrink_to_reference(gray)
+        working_boxes = self._detect_in_working_frame(working_gray)
+        source_boxes = self._rescale_boxes(
+            working_boxes, working_gray.shape, gray.shape
+        )
+        return sort_boxes_reading_order(source_boxes)
+
+    def _shrink_to_reference(self, gray: np.ndarray) -> np.ndarray:
+        long_side = max(gray.shape[:2])
+        if long_side <= self._reference_long_side:
+            return gray
+        scale = self._reference_long_side / long_side
+        return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+    def _rescale_boxes(
+        self,
+        boxes: list[BoundingBox],
+        working_shape: tuple[int, ...],
+        source_shape: tuple[int, ...],
+    ) -> list[BoundingBox]:
+        if working_shape == source_shape:
+            return boxes
+        scale_y = source_shape[0] / working_shape[0]
+        scale_x = source_shape[1] / working_shape[1]
+        return [
+            BoundingBox(
+                x_min=int(round(box.x_min * scale_x)),
+                y_min=int(round(box.y_min * scale_y)),
+                x_max=min(source_shape[1], int(round(box.x_max * scale_x))),
+                y_max=min(source_shape[0], int(round(box.y_max * scale_y))),
+                confidence=box.confidence,
+            )
+            for box in boxes
+        ]
+
+    def _detect_in_working_frame(self, gray: np.ndarray) -> list[BoundingBox]:
         edge_mask = self._extract_edge_mask(gray)
         if self._suppress_border_lines:
             edge_mask = self._remove_border_lines(edge_mask)
@@ -89,7 +129,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         filtered = self._apply_nms(candidates)
         if self._suppress_border_lines:
             filtered = self._filter_tiny_fragments(filtered)
-        return sort_boxes_reading_order(filtered)
+        return filtered
 
     def _filter_tiny_fragments(self, boxes: list[BoundingBox]) -> list[BoundingBox]:
         if len(boxes) < 8:

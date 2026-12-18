@@ -76,6 +76,89 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         blank = np.full((120, 240, 3), 255, dtype=np.uint8)
         self.assertEqual(ClassicalMorphologyTextDetector().detect(blank), [])
 
+    def _build_receipt_like_scene(self, scale: float) -> np.ndarray:
+        canvas = np.full((1000, 640, 3), 245, dtype=np.uint8)
+        lines = (
+            "SUPERMARKET 189C CONG QUYNH",
+            "DT 38325239 FAX 39253859",
+            "HOA DON THANH TOAN",
+            "BANH QUY BO 2 x 12500 25000",
+            "SUA TUOI KHONG DUONG 1 x 31000",
+            "NUOC SUOI 500ML 6 x 4500 27000",
+            "TONG CONG 83000",
+            "TIEN KHACH DUA 100000",
+            "TIEN THOI LAI 17000",
+            "CAM ON QUY KHACH",
+        )
+        for index, text in enumerate(lines):
+            cv2.putText(
+                canvas,
+                text,
+                (20, 60 + index * 90),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (20, 20, 20),
+                2,
+            )
+        if scale == 1.0:
+            return canvas
+        return cv2.resize(
+            canvas, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC
+        )
+
+    def _build_blackhat_detector(
+        self, **overrides: object
+    ) -> ClassicalMorphologyTextDetector:
+        return ClassicalMorphologyTextDetector(
+            edge_method="blackhat_sobel",
+            morph_kernel_size=(15, 1),
+            open_kernel_size=(2, 2),
+            min_width=5,
+            min_height=8,
+            min_area=45,
+            max_area_ratio=0.35,
+            min_aspect_ratio=0.18,
+            max_aspect_ratio=40.0,
+            suppress_border_lines=True,
+            **overrides,
+        )
+
+    def test_classical_detector_is_stable_when_image_is_enlarged(self) -> None:
+        detector = self._build_blackhat_detector()
+        base_scene = self._build_receipt_like_scene(1.0)
+        base_boxes = detector.detect(base_scene)
+        for scale in (1.5, 2.2):
+            scene = self._build_receipt_like_scene(scale)
+            boxes = detector.detect(scene)
+            self.assertEqual(len(boxes), len(base_boxes))
+            for box in boxes:
+                self.assertGreaterEqual(box.x_min, 0)
+                self.assertGreaterEqual(box.y_min, 0)
+                self.assertLessEqual(box.x_max, scene.shape[1])
+                self.assertLessEqual(box.y_max, scene.shape[0])
+            for expected in base_boxes:
+                self.assertTrue(
+                    any(
+                        abs(box.y_min - expected.y_min * scale) <= 6 * scale
+                        and abs(box.x_min - expected.x_min * scale) <= 6 * scale
+                        for box in boxes
+                    )
+                )
+
+    def test_classical_detector_leaves_images_within_reference_size_unscaled(
+        self,
+    ) -> None:
+        scene = self._build_receipt_like_scene(1.0)
+        default_boxes = self._build_blackhat_detector().detect(scene)
+        unbounded_boxes = self._build_blackhat_detector(
+            reference_long_side=10000
+        ).detect(scene)
+        self.assertEqual(default_boxes, unbounded_boxes)
+
+    def test_classical_detector_rejects_invalid_reference_long_side(self) -> None:
+        with self.assertRaises(ValueError):
+            ClassicalMorphologyTextDetector(reference_long_side=0)
+
     def test_classical_detector_rejects_invalid_params(self) -> None:
         with self.assertRaises(ValueError):
             ClassicalMorphologyTextDetector(edge_method="laplacian")
