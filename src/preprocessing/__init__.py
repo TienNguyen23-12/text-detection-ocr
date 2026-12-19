@@ -7,6 +7,7 @@ from src.preprocessing.binarization import (
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
+    FlatFieldPreprocessor,
     GammaContrastPreprocessor,
     HistogramEqualizationPreprocessor,
     HomomorphicIlluminationPreprocessor,
@@ -30,6 +31,7 @@ __all__ = [
     "ClaheContrastPreprocessor",
     "DeskewPreprocessor",
     "DocumentAugmentor",
+    "FlatFieldPreprocessor",
     "GammaContrastPreprocessor",
     "GaussianDenoisePreprocessor",
     "HistogramEqualizationPreprocessor",

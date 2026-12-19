@@ -11,6 +11,7 @@ from src.preprocessing.binarization import (
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
+    FlatFieldPreprocessor,
     GammaContrastPreprocessor,
     HistogramEqualizationPreprocessor,
     HomomorphicIlluminationPreprocessor,
@@ -403,14 +404,79 @@ class GeometryTests(unittest.TestCase):
         np.testing.assert_array_equal(corrected, blank)
 
 
+class FlatFieldTests(unittest.TestCase):
+    def _page(self, height: int = 240, width: int = 320) -> np.ndarray:
+        page = np.full((height, width), 220, dtype=np.uint8)
+        for row in range(20, height - 10, 30):
+            page[row : row + 6, 10 : width - 10] = 40
+        return page
+
+    def _shadowed(self, page: np.ndarray) -> np.ndarray:
+        ramp = np.linspace(0.25, 1.0, page.shape[1], dtype=np.float32)
+        return (page.astype(np.float32) * ramp).astype(np.uint8)
+
+    def test_flattens_paper_brightness_on_shadowed_page(self) -> None:
+        shadowed = self._shadowed(self._page())
+
+        output = FlatFieldPreprocessor().process(shadowed)
+
+        self.assertGreater(int(shadowed[5, -20]) - int(shadowed[5, 20]), 100)
+        self.assertLess(abs(int(output[5, -20]) - int(output[5, 20])), 15)
+        self.assertGreater(int(output[5, 20]), 230)
+        self.assertLess(int(output[22, 20]), 80)
+
+    def test_leaves_evenly_lit_page_unchanged(self) -> None:
+        page = self._page()
+
+        output = FlatFieldPreprocessor().process(page)
+
+        np.testing.assert_array_equal(output, page)
+
+    def test_leaves_page_on_dark_desk_unchanged(self) -> None:
+        photo = cv2.copyMakeBorder(
+            self._page(), 60, 60, 80, 80, cv2.BORDER_CONSTANT, value=40
+        )
+
+        output = FlatFieldPreprocessor().process(photo)
+
+        np.testing.assert_array_equal(output, photo)
+
+    def test_leaves_light_text_on_dark_background_unchanged(self) -> None:
+        inverted = 255 - self._page()
+        inverted[:, 160:] = 20
+
+        output = FlatFieldPreprocessor().process(inverted)
+
+        np.testing.assert_array_equal(output, inverted)
+
+    def test_keeps_shape_of_images_larger_than_reference_side(self) -> None:
+        shadowed = self._shadowed(self._page(1800, 2400))
+
+        output = FlatFieldPreprocessor().process(shadowed)
+
+        self.assertEqual(output.shape, shadowed.shape)
+        self.assertLess(abs(int(output[5, -40]) - int(output[5, 40])), 15)
+
+    def test_rejects_invalid_parameters(self) -> None:
+        for kwargs in (
+            {"min_unevenness": -0.1},
+            {"kernel_size": 30},
+            {"reference_long_side": 0},
+            {"max_background_step": 0.0},
+        ):
+            with self.assertRaises(ValueError):
+                FlatFieldPreprocessor(**kwargs)
+
+
 class DipPresetTests(unittest.TestCase):
     def test_default_dip_chain_orders_geometry_first_and_skip_stages_exist(
         self,
     ) -> None:
         names = [step.name for step in build_default_dip_preprocessors()]
 
-        self.assertEqual(names, ["deskew", "adaptive_restore", "clahe"])
+        self.assertEqual(names, ["deskew", "flat_field", "adaptive_restore", "clahe"])
         self.assertTrue(set(DEFAULT_OCR_SKIP_STAGES).issubset(names))
+        self.assertNotIn("flat_field", DEFAULT_OCR_SKIP_STAGES)
 
 
 if __name__ == "__main__":

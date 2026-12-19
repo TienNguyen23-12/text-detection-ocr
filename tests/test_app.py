@@ -170,7 +170,7 @@ class PipelineFactoryAndHelperTests(unittest.TestCase):
         preprocessors = factory.build_dip_preprocessors()
         self.assertEqual(
             [item.name for item in preprocessors],
-            ["deskew", "adaptive_restore", "clahe"],
+            ["deskew", "flat_field", "adaptive_restore", "clahe"],
         )
         pipeline = factory.build_pipeline(
             "dip_deep_cnn",
