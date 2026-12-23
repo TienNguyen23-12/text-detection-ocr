@@ -76,3 +76,6 @@ class EvaluationMetrics:
     fps: float
     mean_average_precision: float = 0.0
     word_error_rate: float = 0.0
+    end_to_end_cer: float = 0.0
+    map_at_75: float = 0.0
+    map_50_95: float = 0.0

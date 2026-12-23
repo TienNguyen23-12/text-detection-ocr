@@ -10,7 +10,12 @@ from src.core.interfaces import BaseEvaluator, BaseTextDetector, BaseTextRecogni
 from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
 from src.evaluation.ablation import AblationExperimentResult, AblationRunner
 from src.evaluation.metrics import OCREvaluator
-from src.preprocessing import ClaheContrastPreprocessor, MedianDenoisePreprocessor
+from src.preprocessing import (
+    ClaheContrastPreprocessor,
+    DocumentAugmentor,
+    MedianDenoisePreprocessor,
+)
+from src.preprocessing.presets import build_default_dip_preprocessors
 from tests.test_core import ShiftPreprocessor
 
 
@@ -123,7 +128,7 @@ class AblationRunnerTests(unittest.TestCase):
             self.assertGreaterEqual(item.avg_latency_ms, 0.0)
             self.assertAlmostEqual(item.metrics.f1_score, 1.0)
 
-    def test_run_robustness_evaluates_all_six_degradation_conditions(self) -> None:
+    def test_run_robustness_evaluates_all_degradation_conditions(self) -> None:
         runner = self._create_runner()
         images, ground_truths = self._create_sample_batch()
         custom_configs = {
@@ -146,11 +151,68 @@ class AblationRunnerTests(unittest.TestCase):
             "gaussian_noise",
             "motion_blur",
             "low_light",
+            "uneven_illumination",
             "rotated",
         }
         self.assertEqual(len(results), len(expected_conditions) * len(custom_configs))
         self.assertEqual({item.condition_name for item in results}, expected_conditions)
         self.assertTrue(all(item.experiment_type == "robustness" for item in results))
+
+    def test_default_configs_reuse_demo_chain_stages(self) -> None:
+        runner = self._create_runner()
+        ablation = runner.build_default_ablation_configs()
+        robustness = runner.build_default_robustness_configs()
+
+        def stage_names(chain: list) -> list[str]:
+            return [step.name for step in chain]
+
+        demo_names = [
+            step.name
+            for step in build_default_dip_preprocessors()
+            if step.name != "resize"
+        ]
+        self.assertEqual(stage_names(ablation["full_dip"]), demo_names)
+        self.assertEqual(stage_names(robustness["full_dip"]), demo_names)
+        self.assertEqual(
+            stage_names(ablation["full_dip_without_contrast"]),
+            ["deskew", "flat_field", "adaptive_restore"],
+        )
+        self.assertEqual(
+            stage_names(ablation["full_dip_without_flat_field"]),
+            ["deskew", "adaptive_restore", "clahe"],
+        )
+        self.assertEqual(
+            stage_names(ablation["full_dip_with_homomorphic"]),
+            ["deskew", "homomorphic", "adaptive_restore", "clahe"],
+        )
+        self.assertIn("full_dip_with_homomorphic", robustness)
+        for chain in (*ablation.values(), *robustness.values()):
+            self.assertTrue(
+                {"unsharp_mask", "highboost"}.isdisjoint(stage_names(chain))
+            )
+            self.assertFalse(
+                any(name.startswith("adaptive_median") for name in stage_names(chain))
+            )
+
+    def test_uneven_illumination_rejects_invalid_strength(self) -> None:
+        image = np.full((8, 8), 100, dtype=np.uint8)
+        augmentor = DocumentAugmentor()
+        with self.assertRaises(ValueError):
+            augmentor.add_uneven_illumination(image, strength=0.0)
+        with self.assertRaises(ValueError):
+            augmentor.add_uneven_illumination(image, strength=1.0)
+
+    def test_uneven_illumination_degradation_shades_gradually(self) -> None:
+        runner = self._create_runner()
+        image = np.full((60, 120, 3), 200, dtype=np.uint8)
+
+        shaded = runner.build_default_degradations()["uneven_illumination"](image)
+
+        self.assertEqual(shaded.dtype, np.uint8)
+        self.assertEqual(shaded.shape, image.shape)
+        self.assertEqual(int(shaded[0, 0, 0]), 200)
+        self.assertLess(int(shaded[-1, -1, 0]), 100)
+        self.assertGreater(int(shaded[30, 60, 0]), int(shaded[-1, -1, 0]))
 
     def test_ablation_scores_boxes_in_source_frame_after_geometry_steps(self) -> None:
         class ShiftedDetector(BaseTextDetector):

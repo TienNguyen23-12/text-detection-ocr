@@ -1,4 +1,6 @@
 import sys
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ from src.app.worker import (
     PipelineWorker,
     build_default_feedback_workflow,
     extract_display_artifacts,
+    format_stage_caption,
     resolve_tesseract_cmd,
 )
 from src.core.image_utils import (
@@ -26,6 +29,7 @@ from src.pipeline.feedback_sync import (
     FeedbackWorkflowResult,
     SyncActionResult,
 )
+from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 
 try:
     from PyQt6.QtCore import QEvent, QRectF, Qt, pyqtSignal
@@ -92,7 +96,6 @@ def _require_pyqt6() -> None:
 def load_image_bgr(
     path: str | Path,
     max_side: int = 1600,
-    min_side: int = 0,
 ) -> np.ndarray | None:
     try:
         with Image.open(path) as handle:
@@ -106,13 +109,6 @@ def load_image_bgr(
                     max(1, round(height * scale)),
                 )
                 oriented = oriented.resize(resized_size, Image.Resampling.LANCZOS)
-            elif min_side > 0 and longest_side < min_side:
-                scale = min_side / float(max(1, longest_side))
-                resized_size = (
-                    max(1, round(width * scale)),
-                    max(1, round(height * scale)),
-                )
-                oriented = oriented.resize(resized_size, Image.Resampling.BICUBIC)
             rgb = np.asarray(oriented, dtype=np.uint8)
             return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     except (OSError, ValueError):
@@ -317,6 +313,7 @@ class MainWindow(_WindowBase):
         self._displayed_image: np.ndarray | None = None
         self._worker: PipelineWorker | None = None
         self._feedback_worker: FeedbackSyncWorker | None = None
+        self._pending_launch: Callable[[], None] | None = None
         self._camera_active = False
 
         self.setWindowTitle("HCM-UTE Xử Lý Ảnh Số — Nhận Dạng Chữ Trong Ảnh (OCR)")
@@ -362,7 +359,8 @@ class MainWindow(_WindowBase):
 
         self.recognizer_combo = QComboBox()
         self.recognizer_combo.addItem("Tesseract OCR", "tesseract")
-        self.recognizer_combo.addItem("Character CNN", "character_cnn")
+        if self._factory.find_default_character_cnn_weights() is not None:
+            self.recognizer_combo.addItem("Character CNN", "character_cnn")
         self.recognizer_combo.currentIndexChanged.connect(
             self._on_pipeline_config_changed
         )
@@ -520,6 +518,7 @@ class MainWindow(_WindowBase):
         worker.status_changed.connect(self.statusBar().showMessage)
         worker.error_occurred.connect(self._on_worker_error)
         worker.stream_finished.connect(self._on_stream_finished)
+        worker.finished.connect(self._run_pending_launch)
 
     def _apply_initial_pipeline(self) -> None:
         pipeline = self._try_build_active_pipeline()
@@ -601,7 +600,7 @@ class MainWindow(_WindowBase):
         )
         if not selected:
             return
-        image = load_image_bgr(selected, max_side=2200, min_side=1200)
+        image = load_image_bgr(selected, max_side=2200)
         if image is None:
             QMessageBox.warning(self, "Lỗi đọc ảnh", f"Không thể đọc ảnh: {selected}")
             return
@@ -632,7 +631,7 @@ class MainWindow(_WindowBase):
         self.run_on_image(captured)
 
     def run_on_image(self, image: np.ndarray) -> None:
-        self._stop_worker()
+        self._request_worker_stop()
         self._current_image = image.copy()
         self._display_main_image(
             self._current_image, "Ảnh gốc (Đang xử lý...)", reset_zoom=True
@@ -645,32 +644,71 @@ class MainWindow(_WindowBase):
                 self.statusBar().currentMessage(),
             )
             return
+        self._launch_when_idle(
+            partial(self._launch_image, self._worker, pipeline, self._current_image)
+        )
+
+    def _launch_image(
+        self,
+        worker: PipelineWorker,
+        pipeline: TextDetectionOCRPipeline,
+        image: np.ndarray,
+    ) -> None:
         self.statusBar().showMessage("Đang xử lý ảnh...")
-        self._worker.set_pipeline(pipeline)
-        self._worker.set_image_source(self._current_image)
-        self._worker.start()
+        worker.set_pipeline(pipeline)
+        worker.set_image_source(image)
+        worker.start()
 
     def _start_stream(
         self,
         source: str | int,
         enable_capture: bool = False,
     ) -> None:
-        self._stop_worker()
+        self._request_worker_stop()
         pipeline = self._try_build_active_pipeline()
         if pipeline is None or self._worker is None:
             return
         self._current_image = None
+        self._launch_when_idle(
+            partial(self._launch_stream, self._worker, pipeline, source, enable_capture)
+        )
+
+    def _launch_stream(
+        self,
+        worker: PipelineWorker,
+        pipeline: TextDetectionOCRPipeline,
+        source: str | int,
+        enable_capture: bool,
+    ) -> None:
         self._camera_active = enable_capture
         self.capture_btn.setEnabled(enable_capture)
-        self._worker.set_pipeline(pipeline)
-        self._worker.set_stream_source(source)
-        self._worker.start()
+        worker.set_pipeline(pipeline)
+        worker.set_stream_source(source)
+        worker.start()
 
-    def _stop_worker(self) -> None:
+    def _launch_when_idle(self, launch: Callable[[], None]) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._pending_launch = launch
+            self.statusBar().showMessage("Đang chờ lượt xử lý trước kết thúc...")
+            return
+        launch()
+
+    def _run_pending_launch(self) -> None:
+        launch = self._pending_launch
+        self._pending_launch = None
+        if launch is not None:
+            self._launch_when_idle(launch)
+
+    def _request_worker_stop(self) -> None:
+        self._pending_launch = None
         self._camera_active = False
         self.capture_btn.setEnabled(False)
         if self._worker is not None and self._worker.isRunning():
             self._worker.stop_processing()
+
+    def _stop_worker(self) -> None:
+        self._request_worker_stop()
+        if self._worker is not None and self._worker.isRunning():
             self._worker.wait(2000)
 
     def _on_stream_finished(self) -> None:
@@ -786,7 +824,7 @@ class MainWindow(_WindowBase):
         thumb_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
         stage_image = artifact.image.copy()
-        stage_name = artifact.stage_name
+        stage_name = format_stage_caption(artifact)
         thumb_btn.clicked.connect(
             lambda _checked=False, img=stage_image, name=stage_name: (
                 self._display_main_image(img, name)

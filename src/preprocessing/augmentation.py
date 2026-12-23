@@ -65,6 +65,22 @@ class DocumentAugmentor:
         adjusted = to_float32(image) * alpha + beta
         return ensure_uint8(adjusted)
 
+    def add_uneven_illumination(
+        self,
+        image: np.ndarray,
+        strength: float = 0.6,
+    ) -> np.ndarray:
+        validate_image(image)
+        if not 0.0 < strength < 1.0:
+            raise ValueError(f"strength must be in (0.0, 1.0), got {strength}")
+        height, width = image.shape[:2]
+        horizontal_ramp = np.linspace(0.0, 1.0, width, dtype=np.float32)[np.newaxis, :]
+        vertical_ramp = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, np.newaxis]
+        shading = 1.0 - strength * 0.5 * (horizontal_ramp + vertical_ramp)
+        if image.ndim == 3:
+            shading = shading[:, :, np.newaxis]
+        return ensure_uint8(to_float32(image) * shading)
+
     def rotation_transform(
         self, image_shape: tuple[int, int], angle_deg: float
     ) -> np.ndarray:

@@ -1,4 +1,5 @@
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,9 @@ from src.detection import (
     HybridCNNTextDetector,
     OpenCVEastTextDetector,
     TextRegionCNN,
+    build_text_proposal_detector,
 )
+from src.evaluation.metrics import compute_box_iou
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.recognition import (
     CharacterCNNNet,
@@ -154,6 +157,81 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
             reference_long_side=10000
         ).detect(scene)
         self.assertEqual(default_boxes, unbounded_boxes)
+
+    def _build_dense_text_scene(self, underlined: bool = False) -> np.ndarray:
+        scene = np.full((180, 640), 245, dtype=np.uint8)
+        for baseline in range(40, 160, 15):
+            cv2.putText(
+                scene,
+                "INVOICE TOTAL 1250",
+                (40, baseline),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                30,
+                1,
+                cv2.LINE_AA,
+            )
+            if underlined and baseline < 145:
+                cv2.line(scene, (45, baseline + 2), (105, baseline + 2), 30, 1)
+        return scene
+
+    def test_proposal_detector_finds_same_lines_for_light_text_on_dark(self) -> None:
+        detector = build_text_proposal_detector()
+        dark_on_light = self._build_dense_text_scene()
+        expected = detector.detect(dark_on_light)
+        actual = detector.detect(255 - dark_on_light)
+        self.assertEqual(len(expected), 8)
+        self.assertEqual(len(actual), 8)
+        for box in expected:
+            best_iou = max(compute_box_iou(box, other) for other in actual)
+            self.assertGreater(best_iou, 0.8)
+
+    def test_proposal_detector_excludes_short_underlines_from_lines(self) -> None:
+        boxes = build_text_proposal_detector().detect(
+            self._build_dense_text_scene(underlined=True)
+        )
+        self.assertEqual(len(boxes), 8)
+        self.assertLessEqual(max(box.height for box in boxes), 12)
+
+    def test_proposal_detector_enlarges_images_with_tiny_letters(self) -> None:
+        base_boxes = build_text_proposal_detector().detect(
+            self._build_receipt_like_scene(1.0)
+        )
+        tiny_scene = self._build_receipt_like_scene(0.3)
+        boxes = build_text_proposal_detector().detect(tiny_scene)
+        matched = [
+            expected
+            for expected in base_boxes
+            if any(
+                compute_box_iou(
+                    BoundingBox(
+                        x_min=int(expected.x_min * 0.3),
+                        y_min=int(expected.y_min * 0.3),
+                        x_max=int(expected.x_max * 0.3) + 1,
+                        y_max=int(expected.y_max * 0.3) + 1,
+                    ),
+                    box,
+                )
+                >= 0.5
+                for box in boxes
+            )
+        ]
+        self.assertGreaterEqual(len(matched), len(base_boxes) - 1)
+        self.assertTrue(all(box.x_max <= tiny_scene.shape[1] for box in boxes))
+        self.assertTrue(all(box.y_max <= tiny_scene.shape[0] for box in boxes))
+
+    def test_proposal_detector_keeps_scale_of_small_image_with_large_letters(
+        self,
+    ) -> None:
+        crop = self._build_receipt_like_scene(1.0)[:400]
+        self.assertEqual(
+            build_text_proposal_detector().detect(crop),
+            build_text_proposal_detector(min_letter_height=0).detect(crop),
+        )
+
+    def test_classical_detector_rejects_negative_min_letter_height(self) -> None:
+        with self.assertRaises(ValueError):
+            ClassicalMorphologyTextDetector(min_letter_height=-1)
 
     def test_classical_detector_rejects_invalid_reference_long_side(self) -> None:
         with self.assertRaises(ValueError):
@@ -380,7 +458,7 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         self.assertTrue(any(box.x_min > 220 and box.y_min < 70 for box in boxes))
         self.assertTrue(any(box.y_min > 140 for box in boxes))
 
-    def test_blackhat_sobel_handles_dark_margins_faint_text_and_line_splitting(
+    def test_proposal_detector_handles_dark_margins_faint_text_and_line_splitting(
         self,
     ) -> None:
         receipt = np.full((360, 480, 3), 210, dtype=np.uint8)
@@ -425,18 +503,7 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         )
         cv2.line(receipt, (200, 233), (200, 240), (95, 95, 95), 2)
 
-        detector = ClassicalMorphologyTextDetector(
-            edge_method="blackhat_sobel",
-            morph_kernel_size=(15, 1),
-            open_kernel_size=(2, 2),
-            min_width=5,
-            min_height=8,
-            min_area=45,
-            max_area_ratio=0.35,
-            min_aspect_ratio=0.18,
-            max_aspect_ratio=40.0,
-            suppress_border_lines=True,
-        )
+        detector = build_text_proposal_detector()
         boxes = detector.detect(receipt)
         self.assertTrue(
             any(120 <= box.y_min <= 155 and box.x_min >= 40 for box in boxes)
@@ -446,7 +513,7 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         self.assertTrue(all(box.height < 36 for box in bottom_boxes))
         self.assertFalse(any(box.x_min <= 2 and box.height > 40 for box in boxes))
 
-    def test_blackhat_sobel_resists_paper_grain_noise_on_faint_receipt(
+    def test_proposal_detector_resists_paper_grain_noise_on_faint_receipt(
         self,
     ) -> None:
         receipt = np.full((600, 640, 3), 185, dtype=np.uint8)
@@ -506,18 +573,7 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         from src.preprocessing import ClaheContrastPreprocessor
 
         clahe_receipt = ClaheContrastPreprocessor(clip_limit=1.5).process(noisy_receipt)
-        detector = ClassicalMorphologyTextDetector(
-            edge_method="blackhat_sobel",
-            morph_kernel_size=(15, 1),
-            open_kernel_size=(2, 2),
-            min_width=5,
-            min_height=8,
-            min_area=45,
-            max_area_ratio=0.35,
-            min_aspect_ratio=0.18,
-            max_aspect_ratio=40.0,
-            suppress_border_lines=True,
-        )
+        detector = build_text_proposal_detector()
         boxes = detector.detect(clahe_receipt)
         mid_boxes = [box for box in boxes if 185 <= box.y_min <= 290]
         bottom_boxes = [box for box in boxes if 355 <= box.y_min <= 425]
@@ -813,6 +869,24 @@ class RecognizerAndClassifierTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "torch is not installed")
 class DeepCNNModelTests(unittest.TestCase):
+    def test_loading_weights_zeroes_only_negligible_values(self) -> None:
+        import torch
+
+        source = TextRegionCNN()
+        with torch.no_grad():
+            source.classifier[1].weight[0, 0] = 1e-40
+            source.classifier[1].weight[0, 1] = 0.25
+            source.classifier[1].weight[0, 2] = -1e-6
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            weights_path = Path(tmp_dir) / "weights.pth"
+            torch.save({"model_state_dict": source.state_dict()}, weights_path)
+            detector = HybridCNNTextDetector(weights_path=weights_path)
+
+        loaded = detector._model.classifier[1].weight.detach()
+        self.assertEqual(float(loaded[0, 0]), 0.0)
+        self.assertEqual(float(loaded[0, 1]), 0.25)
+        self.assertAlmostEqual(float(loaded[0, 2]), -1e-6, places=12)
+
     def test_text_region_cnn_forward_and_hybrid_detector_pipeline(self) -> None:
         import torch
 
