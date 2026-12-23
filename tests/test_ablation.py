@@ -2,13 +2,19 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
 from src.core.interfaces import BaseEvaluator, BaseTextDetector, BaseTextRecognizer
 from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
-from src.evaluation.ablation import AblationExperimentResult, AblationRunner
+from src.evaluation.ablation import (
+    CONDITION_NAMES,
+    AblationExperimentResult,
+    AblationRunner,
+)
+from src.evaluation.ablation import main as ablation_main
 from src.evaluation.metrics import OCREvaluator
 from src.preprocessing import (
     ClaheContrastPreprocessor,
@@ -158,6 +164,99 @@ class AblationRunnerTests(unittest.TestCase):
         self.assertEqual({item.condition_name for item in results}, expected_conditions)
         self.assertTrue(all(item.experiment_type == "robustness" for item in results))
 
+    def test_ablation_configs_run_under_requested_degradations(self) -> None:
+        class MarkDetector(BaseTextDetector):
+            @property
+            def name(self) -> str:
+                return "mark_detector"
+
+            def detect(self, image: np.ndarray) -> list[BoundingBox]:
+                rows, columns = np.nonzero(image[:, :, 0] < 128)
+                return [
+                    BoundingBox(
+                        x_min=int(columns.min()),
+                        y_min=int(rows.min()),
+                        x_max=int(columns.max()) + 1,
+                        y_max=int(rows.max()) + 1,
+                    )
+                ]
+
+        runner = AblationRunner(
+            detector=MarkDetector(),
+            recognizer=StubTextRecognizer(),
+            evaluator=OCREvaluator(iou_threshold=0.5),
+        )
+        image = np.full((200, 300, 3), 255, dtype=np.uint8)
+        image[40:80, 200:240] = 0
+        mark = RecognizedText(
+            box=BoundingBox(x_min=200, y_min=40, x_max=240, y_max=80),
+            text="HCMUTE",
+            confidence=1.0,
+        )
+        degradations = runner.build_default_degradations()
+
+        results = runner.run_ablation(
+            [image],
+            [[mark]],
+            configs={"no_preprocessing": []},
+            degradations={name: degradations[name] for name in ("clean", "rotated")},
+            geometries=runner.build_default_degradation_geometries(),
+        )
+
+        self.assertEqual(
+            [(item.experiment_type, item.condition_name) for item in results],
+            [("ablation", "clean"), ("ablation", "rotated")],
+        )
+        for item in results:
+            self.assertAlmostEqual(item.metrics.f1_score, 1.0)
+
+    def _run_ablation_main(self, extra_args: list[str]) -> dict[str, set[str]]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "images").mkdir()
+            (root / "gt").mkdir()
+            images, _ = self._create_sample_batch()
+            cv2.imwrite(str(root / "images" / "img_0.png"), images[0])
+            (root / "gt" / "gt_img_0.txt").write_text(
+                "10,10,150,10,150,54,10,54,HCMUTE\n", encoding="utf-8"
+            )
+            args = ["--dataset-dir", str(root), "--output-dir", str(root / "out")]
+            args += ["--cnn-weights", str(root / "missing.pth"), "--detection-only"]
+            with patch(
+                "src.recognition.TesseractTextRecognizer",
+                side_effect=AssertionError("OCR must stay off"),
+            ):
+                self.assertEqual(ablation_main([*args, *extra_args]), 0)
+            conditions: dict[str, set[str]] = {}
+            for name in ("ablation", "robustness"):
+                csv_path = root / "out" / f"{name}_results.csv"
+                with csv_path.open(encoding="utf-8", newline="") as handle:
+                    conditions[name] = {
+                        row["condition_name"] for row in csv.DictReader(handle)
+                    }
+            return conditions
+
+    def test_main_measures_ablation_on_clean_images_by_default(self) -> None:
+        conditions = self._run_ablation_main([])
+
+        self.assertEqual(conditions["ablation"], {"clean"})
+        self.assertEqual(len(conditions["robustness"]), 7)
+
+    def test_main_limits_both_experiments_to_selected_conditions(self) -> None:
+        conditions = self._run_ablation_main(["--conditions", "clean", "rotated"])
+
+        self.assertEqual(conditions["ablation"], {"clean", "rotated"})
+        self.assertEqual(conditions["robustness"], {"clean", "rotated"})
+
+    def test_main_rejects_unknown_condition_name(self) -> None:
+        with self.assertRaises(SystemExit):
+            self._run_ablation_main(["--conditions", "foggy"])
+
+    def test_condition_names_match_default_degradations(self) -> None:
+        self.assertEqual(
+            tuple(self._create_runner().build_default_degradations()), CONDITION_NAMES
+        )
+
     def test_default_configs_reuse_demo_chain_stages(self) -> None:
         runner = self._create_runner()
         ablation = runner.build_default_ablation_configs()
@@ -166,24 +265,25 @@ class AblationRunnerTests(unittest.TestCase):
         def stage_names(chain: list) -> list[str]:
             return [step.name for step in chain]
 
-        demo_names = [
-            step.name
-            for step in build_default_dip_preprocessors()
-            if step.name != "resize"
-        ]
+        demo_names = [step.name for step in build_default_dip_preprocessors()]
+        self.assertEqual(demo_names[0], "resize")
         self.assertEqual(stage_names(ablation["full_dip"]), demo_names)
         self.assertEqual(stage_names(robustness["full_dip"]), demo_names)
         self.assertEqual(
             stage_names(ablation["full_dip_without_contrast"]),
-            ["deskew", "flat_field", "adaptive_restore"],
+            ["resize", "deskew", "flat_field", "adaptive_restore"],
         )
         self.assertEqual(
             stage_names(ablation["full_dip_without_flat_field"]),
-            ["deskew", "adaptive_restore", "clahe"],
+            ["resize", "deskew", "adaptive_restore", "clahe"],
         )
         self.assertEqual(
             stage_names(ablation["full_dip_with_homomorphic"]),
-            ["deskew", "homomorphic", "adaptive_restore", "clahe"],
+            ["resize", "deskew", "homomorphic", "adaptive_restore", "clahe"],
+        )
+        self.assertEqual(stage_names(ablation["resize_only"]), ["resize"])
+        self.assertEqual(
+            stage_names(ablation["full_dip_without_resize"]), demo_names[1:]
         )
         self.assertIn("full_dip_with_homomorphic", robustness)
         for chain in (*ablation.values(), *robustness.values()):

@@ -34,6 +34,15 @@ from src.preprocessing.presets import (
 
 DegradationFn = Callable[[np.ndarray], np.ndarray]
 GeometryFn = Callable[[tuple[int, int]], np.ndarray]
+CONDITION_NAMES = (
+    "clean",
+    "salt_pepper",
+    "gaussian_noise",
+    "motion_blur",
+    "low_light",
+    "uneven_illumination",
+    "rotated",
+)
 
 
 @dataclass(frozen=True)
@@ -84,6 +93,7 @@ class AblationRunner:
 
     def build_default_ablation_configs(self) -> dict[str, list[BasePreprocessor]]:
         stages = self._build_demo_stages()
+        resize = stages["resize"]
         deskew = stages["deskew"]
         flat_field = stages["flat_field"]
         restore = stages["adaptive_restore"]
@@ -91,21 +101,35 @@ class AblationRunner:
         homomorphic = self._build_homomorphic()
         return {
             "no_preprocessing": [],
+            "resize_only": [resize],
             "deskew_only": [deskew],
             "flat_field_only": [flat_field],
             "adaptive_restore_only": [restore],
             "contrast_clahe_only": [contrast],
             "homomorphic_only": [homomorphic],
-            "full_dip": [deskew, flat_field, restore, contrast],
-            "full_dip_without_deskew": [flat_field, restore, contrast],
-            "full_dip_without_flat_field": [deskew, restore, contrast],
-            "full_dip_without_adaptive_restore": [deskew, flat_field, contrast],
-            "full_dip_without_contrast": [deskew, flat_field, restore],
-            "full_dip_with_homomorphic": [deskew, homomorphic, restore, contrast],
+            "full_dip": [resize, deskew, flat_field, restore, contrast],
+            "full_dip_without_resize": [deskew, flat_field, restore, contrast],
+            "full_dip_without_deskew": [resize, flat_field, restore, contrast],
+            "full_dip_without_flat_field": [resize, deskew, restore, contrast],
+            "full_dip_without_adaptive_restore": [
+                resize,
+                deskew,
+                flat_field,
+                contrast,
+            ],
+            "full_dip_without_contrast": [resize, deskew, flat_field, restore],
+            "full_dip_with_homomorphic": [
+                resize,
+                deskew,
+                homomorphic,
+                restore,
+                contrast,
+            ],
         }
 
     def build_default_robustness_configs(self) -> dict[str, list[BasePreprocessor]]:
         stages = self._build_demo_stages()
+        resize = stages["resize"]
         deskew = stages["deskew"]
         flat_field = stages["flat_field"]
         restore = stages["adaptive_restore"]
@@ -118,9 +142,15 @@ class AblationRunner:
         )
         return {
             "no_preprocessing": [],
-            "full_dip": [deskew, flat_field, restore, contrast],
-            "full_dip_with_homomorphic": [deskew, homomorphic, restore, contrast],
-            "wiener_dip": [deskew, wiener, contrast],
+            "full_dip": [resize, deskew, flat_field, restore, contrast],
+            "full_dip_with_homomorphic": [
+                resize,
+                deskew,
+                homomorphic,
+                restore,
+                contrast,
+            ],
+            "wiener_dip": [resize, deskew, wiener, contrast],
         }
 
     def _build_demo_stages(self) -> dict[str, BasePreprocessor]:
@@ -180,24 +210,17 @@ class AblationRunner:
         images: list[np.ndarray],
         ground_truths: list[list[RecognizedText]],
         configs: dict[str, list[BasePreprocessor]] | None = None,
+        degradations: dict[str, DegradationFn] | None = None,
+        geometries: dict[str, GeometryFn] | None = None,
     ) -> list[AblationExperimentResult]:
-        self._validate_inputs(images, ground_truths)
-        active_configs = (
-            self.build_default_ablation_configs() if configs is None else configs
+        return self._run_conditions(
+            "ablation",
+            images,
+            ground_truths,
+            self.build_default_ablation_configs() if configs is None else configs,
+            {"clean": np.copy} if degradations is None else degradations,
+            geometries or {},
         )
-        results: list[AblationExperimentResult] = []
-        for variant_name, preprocessors in active_configs.items():
-            results.append(
-                self._evaluate_variant(
-                    experiment_type="ablation",
-                    variant_name=variant_name,
-                    condition_name="clean",
-                    preprocessors=preprocessors,
-                    images=images,
-                    ground_truths=ground_truths,
-                )
-            )
-        return results
 
     def run_robustness(
         self,
@@ -208,10 +231,6 @@ class AblationRunner:
         seed: int = 42,
         geometries: dict[str, GeometryFn] | None = None,
     ) -> list[AblationExperimentResult]:
-        self._validate_inputs(images, ground_truths)
-        active_configs = (
-            self.build_default_robustness_configs() if configs is None else configs
-        )
         active_degradations = (
             self.build_default_degradations(seed=seed)
             if degradations is None
@@ -222,19 +241,37 @@ class AblationRunner:
             if geometries is None and degradations is None
             else dict(geometries or {})
         )
+        return self._run_conditions(
+            "robustness",
+            images,
+            ground_truths,
+            self.build_default_robustness_configs() if configs is None else configs,
+            active_degradations,
+            active_geometries,
+        )
 
+    def _run_conditions(
+        self,
+        experiment_type: str,
+        images: list[np.ndarray],
+        ground_truths: list[list[RecognizedText]],
+        configs: dict[str, list[BasePreprocessor]],
+        degradations: dict[str, DegradationFn],
+        geometries: dict[str, GeometryFn],
+    ) -> list[AblationExperimentResult]:
+        self._validate_inputs(images, ground_truths)
         results: list[AblationExperimentResult] = []
-        for condition_name, transform in active_degradations.items():
+        for condition_name, transform in degradations.items():
             degraded_images = [transform(image) for image in images]
-            geometry = active_geometries.get(condition_name)
+            geometry = geometries.get(condition_name)
             degradation_transforms = [
                 None if geometry is None else geometry(image.shape[:2])
                 for image in images
             ]
-            for variant_name, preprocessors in active_configs.items():
+            for variant_name, preprocessors in configs.items():
                 results.append(
                     self._evaluate_variant(
-                        experiment_type="robustness",
+                        experiment_type=experiment_type,
                         variant_name=variant_name,
                         condition_name=condition_name,
                         preprocessors=preprocessors,
@@ -302,7 +339,7 @@ class AblationRunner:
         preprocessors: list[BasePreprocessor],
         images: list[np.ndarray],
         ground_truths: list[list[RecognizedText]],
-        degradation_transforms: list[np.ndarray | None] | None = None,
+        degradation_transforms: list[np.ndarray | None],
     ) -> AblationExperimentResult:
         pipeline = TextDetectionOCRPipeline(
             preprocessors=preprocessors,
@@ -314,13 +351,10 @@ class AblationRunner:
         )
         predictions: list[list[RecognizedText]] = []
         latencies_ms: list[float] = []
-        for index, image in enumerate(images):
+        for image, degradation_transform in zip(
+            images, degradation_transforms, strict=True
+        ):
             result = pipeline.run(image)
-            degradation_transform = (
-                None
-                if degradation_transforms is None
-                else degradation_transforms[index]
-            )
             source_transform = compose_transforms(
                 degradation_transform, result.source_to_preprocessed
             )
@@ -362,12 +396,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/ablation"))
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--conditions",
+        nargs="+",
+        choices=CONDITION_NAMES,
+        default=None,
+        help="Degradations for both experiments; "
+        "by default ablation uses clean images and robustness uses all",
+    )
+    parser.add_argument(
+        "--detection-only",
+        action="store_true",
+        help="Skip OCR and measure detection only",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     from src.app.worker import resolve_tesseract_cmd
     from src.detection import HybridCNNTextDetector, build_text_proposal_detector
+    from src.evaluation.benchmark import DetectionOnlyRecognizer
     from src.evaluation.dataset import (
         ICDAR2015DatasetLoader,
         annotations_to_ground_truths,
@@ -405,21 +453,38 @@ def main(argv: list[str] | None = None) -> int:
         if args.cnn_weights is not None and args.cnn_weights.is_file()
         else proposal_detector
     )
-    tesseract_cmd = args.tesseract_cmd or resolve_tesseract_cmd()
-    resolved_lang = resolve_ocr_language(args.language, tesseract_cmd=tesseract_cmd)
-    recognizer = TesseractTextRecognizer(
-        language=resolved_lang,
-        tesseract_cmd=tesseract_cmd,
-        disable_dawg=True,
-    )
+    recognizer: BaseTextRecognizer = DetectionOnlyRecognizer()
+    if not args.detection_only:
+        tesseract_cmd = args.tesseract_cmd or resolve_tesseract_cmd()
+        recognizer = TesseractTextRecognizer(
+            language=resolve_ocr_language(args.language, tesseract_cmd=tesseract_cmd),
+            tesseract_cmd=tesseract_cmd,
+            disable_dawg=True,
+        )
     runner = AblationRunner(
         detector=detector,
         recognizer=recognizer,
         evaluator=OCREvaluator(iou_threshold=0.5),
     )
 
-    ablation_results = runner.run_ablation(images, ground_truths)
-    robustness_results = runner.run_robustness(images, ground_truths, seed=args.seed)
+    degradations = runner.build_default_degradations(seed=args.seed)
+    geometries = runner.build_default_degradation_geometries()
+    ablation_results = runner.run_ablation(
+        images,
+        ground_truths,
+        degradations={
+            name: degradations[name] for name in args.conditions or ["clean"]
+        },
+        geometries=geometries,
+    )
+    robustness_results = runner.run_robustness(
+        images,
+        ground_truths,
+        degradations={
+            name: degradations[name] for name in args.conditions or degradations
+        },
+        geometries=geometries,
+    )
     ablation_csv = runner.export_csv(
         ablation_results, args.output_dir / "ablation_results.csv"
     )
