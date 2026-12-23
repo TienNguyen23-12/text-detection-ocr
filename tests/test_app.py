@@ -195,7 +195,7 @@ class PipelineFactoryAndHelperTests(unittest.TestCase):
         preprocessors = factory.build_dip_preprocessors()
         self.assertEqual(
             [item.name for item in preprocessors],
-            ["resize", "deskew", "adaptive_restore", "clahe"],
+            ["resize", "deskew", "flat_field", "adaptive_restore", "clahe"],
         )
         import torch
 

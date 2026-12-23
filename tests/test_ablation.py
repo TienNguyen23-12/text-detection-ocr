@@ -15,6 +15,7 @@ from src.preprocessing import (
     DocumentAugmentor,
     MedianDenoisePreprocessor,
 )
+from src.preprocessing.presets import build_default_dip_preprocessors
 from tests.test_core import ShiftPreprocessor
 
 
@@ -165,12 +166,20 @@ class AblationRunnerTests(unittest.TestCase):
         def stage_names(chain: list) -> list[str]:
             return [step.name for step in chain]
 
-        demo_names = ["deskew", "adaptive_restore", "clahe"]
+        demo_names = [
+            step.name
+            for step in build_default_dip_preprocessors()
+            if step.name != "resize"
+        ]
         self.assertEqual(stage_names(ablation["full_dip"]), demo_names)
         self.assertEqual(stage_names(robustness["full_dip"]), demo_names)
         self.assertEqual(
             stage_names(ablation["full_dip_without_contrast"]),
-            ["deskew", "adaptive_restore"],
+            ["deskew", "flat_field", "adaptive_restore"],
+        )
+        self.assertEqual(
+            stage_names(ablation["full_dip_without_flat_field"]),
+            ["deskew", "adaptive_restore", "clahe"],
         )
         self.assertEqual(
             stage_names(ablation["full_dip_with_homomorphic"]),

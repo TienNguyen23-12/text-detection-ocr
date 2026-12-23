@@ -65,6 +65,82 @@ class ClaheContrastPreprocessor(LuminancePreprocessor):
         return float(np.median(tile_ranges))
 
 
+class FlatFieldPreprocessor(LuminancePreprocessor):
+    def __init__(
+        self,
+        min_unevenness: float = 0.5,
+        max_background_step: float = 0.02,
+        kernel_size: int = 31,
+        reference_long_side: int = 1200,
+    ) -> None:
+        if min_unevenness < 0.0:
+            raise ValueError(f"min_unevenness must be >= 0, got {min_unevenness}")
+        if max_background_step <= 0.0:
+            raise ValueError(
+                f"max_background_step must be > 0, got {max_background_step}"
+            )
+        if kernel_size < 3 or kernel_size % 2 == 0:
+            raise ValueError(
+                f"kernel_size must be an odd integer >= 3, got {kernel_size}"
+            )
+        if reference_long_side <= 0:
+            raise ValueError(
+                f"reference_long_side must be > 0, got {reference_long_side}"
+            )
+        self._min_unevenness = min_unevenness
+        self._max_background_step = max_background_step
+        self._kernel_size = kernel_size
+        self._reference_long_side = reference_long_side
+
+    @property
+    def name(self) -> str:
+        return "flat_field"
+
+    def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
+        background = self._estimate_background(self._downscale_to_reference(channel))
+        if not self._is_soft_shadow(background):
+            return channel.copy()
+        height, width = channel.shape
+        if background.shape != channel.shape:
+            background = cv2.resize(
+                background, (width, height), interpolation=cv2.INTER_LINEAR
+            )
+        flattened = to_float32(channel) / np.maximum(background, 1.0) * 255.0
+        return ensure_uint8(np.clip(flattened, 0.0, 255.0))
+
+    def _downscale_to_reference(self, channel: np.ndarray) -> np.ndarray:
+        scale = self._reference_long_side / max(channel.shape)
+        if scale >= 1.0:
+            return channel
+        return cv2.resize(
+            channel, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
+        )
+
+    def _estimate_background(self, channel: np.ndarray) -> np.ndarray:
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (self._kernel_size, self._kernel_size)
+        )
+        closed = cv2.morphologyEx(
+            channel, cv2.MORPH_CLOSE, kernel, borderType=cv2.BORDER_REPLICATE
+        )
+        smoothed = cv2.GaussianBlur(
+            closed,
+            (self._kernel_size, self._kernel_size),
+            0,
+            borderType=cv2.BORDER_REFLECT,
+        )
+        return to_float32(smoothed)
+
+    def _is_soft_shadow(self, background: np.ndarray) -> bool:
+        low, high = np.percentile(background, (5.0, 95.0))
+        brightest = max(float(high), 1.0)
+        if float(high - low) / brightest < self._min_unevenness:
+            return False
+        step_y, step_x = np.gradient(background)
+        largest_step = float(np.hypot(step_x, step_y).max()) / brightest
+        return largest_step <= self._max_background_step
+
+
 class HomomorphicIlluminationPreprocessor(LuminancePreprocessor):
     _NORMALIZATION_PERCENTILES: tuple[float, float] = (1.0, 99.0)
 

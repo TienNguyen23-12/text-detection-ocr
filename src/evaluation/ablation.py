@@ -84,25 +84,29 @@ class AblationRunner:
     def build_default_ablation_configs(self) -> dict[str, list[BasePreprocessor]]:
         stages = self._build_demo_stages()
         deskew = stages["deskew"]
+        flat_field = stages["flat_field"]
         restore = stages["adaptive_restore"]
         contrast = stages["clahe"]
         homomorphic = self._build_homomorphic()
         return {
             "no_preprocessing": [],
             "deskew_only": [deskew],
+            "flat_field_only": [flat_field],
             "adaptive_restore_only": [restore],
             "contrast_clahe_only": [contrast],
             "homomorphic_only": [homomorphic],
-            "full_dip": [deskew, restore, contrast],
-            "full_dip_without_deskew": [restore, contrast],
-            "full_dip_without_adaptive_restore": [deskew, contrast],
-            "full_dip_without_contrast": [deskew, restore],
+            "full_dip": [deskew, flat_field, restore, contrast],
+            "full_dip_without_deskew": [flat_field, restore, contrast],
+            "full_dip_without_flat_field": [deskew, restore, contrast],
+            "full_dip_without_adaptive_restore": [deskew, flat_field, contrast],
+            "full_dip_without_contrast": [deskew, flat_field, restore],
             "full_dip_with_homomorphic": [deskew, homomorphic, restore, contrast],
         }
 
     def build_default_robustness_configs(self) -> dict[str, list[BasePreprocessor]]:
         stages = self._build_demo_stages()
         deskew = stages["deskew"]
+        flat_field = stages["flat_field"]
         restore = stages["adaptive_restore"]
         contrast = stages["clahe"]
         homomorphic = self._build_homomorphic()
@@ -113,7 +117,7 @@ class AblationRunner:
         )
         return {
             "no_preprocessing": [],
-            "full_dip": [deskew, restore, contrast],
+            "full_dip": [deskew, flat_field, restore, contrast],
             "full_dip_with_homomorphic": [deskew, homomorphic, restore, contrast],
             "wiener_dip": [deskew, wiener, contrast],
         }
