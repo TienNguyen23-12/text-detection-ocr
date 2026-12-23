@@ -32,7 +32,7 @@ These files are not stored in Git. Place them at the paths below before running 
 | `data/models/frozen_east_text_detection.pb` | preset 4 | link in OpenCV's `samples/dnn/text_detection.py` |
 | `outputs/best_text_cnn.pth` | preset 3 | output of the Kaggle training run |
 
-Check that `outputs/best_text_cnn.pth` exists before measuring preset 3: without it the demo reports the missing file, but the benchmark skips preset 3 without a message.
+The demo, the benchmark and the ablation report a missing `best_text_cnn.pth`, and the benchmark also stops when the EAST `.pb` is missing. Both commands take `--cnn-weights` for another location; the benchmark also takes `--east-model`.
 
 ## Code Quality & Tests
 

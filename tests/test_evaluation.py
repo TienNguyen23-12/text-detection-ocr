@@ -467,6 +467,12 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("2_dip_classical", pipelines)
         self.assertEqual(len(pipelines), 2)
 
+    def test_benchmark_pipelines_report_missing_model_files(self) -> None:
+        missing = Path("missing_model_file")
+        for argument in ("cnn_weights_path", "east_model_path"):
+            with self.subTest(argument), self.assertRaises(FileNotFoundError):
+                build_default_benchmark_pipelines(**{argument: missing})
+
     def test_classical_detector_comparison_varies_only_the_detector(self) -> None:
         pipelines = build_classical_detector_pipelines()
         self.assertEqual(

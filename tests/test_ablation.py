@@ -6,9 +6,11 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+import torch
 
 from src.core.interfaces import BaseEvaluator, BaseTextDetector, BaseTextRecognizer
 from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
+from src.detection import TextRegionCNN
 from src.evaluation.ablation import (
     CONDITION_NAMES,
     AblationExperimentResult,
@@ -220,8 +222,10 @@ class AblationRunnerTests(unittest.TestCase):
             (root / "gt" / "gt_img_0.txt").write_text(
                 "10,10,150,10,150,54,10,54,HCMUTE\n", encoding="utf-8"
             )
+            weights_path = root / "weights.pth"
+            torch.save(TextRegionCNN(input_size=(32, 64)).state_dict(), weights_path)
             args = ["--dataset-dir", str(root), "--output-dir", str(root / "out")]
-            args += ["--cnn-weights", str(root / "missing.pth"), "--detection-only"]
+            args += ["--cnn-weights", str(weights_path), "--detection-only"]
             with patch(
                 "src.recognition.TesseractTextRecognizer",
                 side_effect=AssertionError("OCR must stay off"),
@@ -247,6 +251,10 @@ class AblationRunnerTests(unittest.TestCase):
 
         self.assertEqual(conditions["ablation"], {"clean", "rotated"})
         self.assertEqual(conditions["robustness"], {"clean", "rotated"})
+
+    def test_main_reports_missing_cnn_weights(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            self._run_ablation_main(["--cnn-weights", "missing_weights.pth"])
 
     def test_main_rejects_unknown_condition_name(self) -> None:
         with self.assertRaises(SystemExit):

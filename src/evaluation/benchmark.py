@@ -97,7 +97,7 @@ def build_default_benchmark_pipelines(
         ),
     }
 
-    if cnn_weights_path is not None and Path(cnn_weights_path).is_file():
+    if cnn_weights_path is not None:
         from src.detection import HybridCNNTextDetector
 
         proposal_detector = build_text_proposal_detector()
@@ -115,7 +115,7 @@ def build_default_benchmark_pipelines(
             ocr_skip_stages=DEFAULT_OCR_SKIP_STAGES,
         )
 
-    if east_model_path is not None and Path(east_model_path).is_file():
+    if east_model_path is not None:
         pipelines["4_dip_east_pretrained"] = TextDetectionOCRPipeline(
             preprocessors=build_default_dip_preprocessors(),
             detector=OpenCVEastTextDetector(

@@ -443,15 +443,10 @@ def main(argv: list[str] | None = None) -> int:
         images.append(image)
         ground_truths.append(annotations_to_ground_truths(sample.annotations))
 
-    proposal_detector = build_text_proposal_detector()
-    detector: BaseTextDetector = (
-        HybridCNNTextDetector(
-            proposal_detector=proposal_detector,
-            weights_path=args.cnn_weights,
-            confidence_threshold=0.45,
-        )
-        if args.cnn_weights is not None and args.cnn_weights.is_file()
-        else proposal_detector
+    detector = HybridCNNTextDetector(
+        proposal_detector=build_text_proposal_detector(),
+        weights_path=args.cnn_weights,
+        confidence_threshold=0.45,
     )
     recognizer: BaseTextRecognizer = DetectionOnlyRecognizer()
     if not args.detection_only:
