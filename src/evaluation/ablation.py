@@ -20,6 +20,7 @@ from src.core.interfaces import (
     BaseTextRecognizer,
 )
 from src.core.models import EvaluationMetrics, RecognizedText
+from src.evaluation.metrics import merge_into_text_lines
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
     DocumentAugmentor,
@@ -324,15 +325,20 @@ class AblationRunner:
                 degradation_transform, result.source_to_preprocessed
             )
             predictions.append(
-                map_detections_to_source_frame(
-                    result.detections,
-                    source_transform,
-                    (image.shape[1], image.shape[0]),
+                merge_into_text_lines(
+                    map_detections_to_source_frame(
+                        result.detections,
+                        source_transform,
+                        (image.shape[1], image.shape[0]),
+                    )
                 )
             )
             latencies_ms.append(result.elapsed_ms)
 
-        metrics = self._evaluator.evaluate(predictions, ground_truths, latencies_ms)
+        line_ground_truths = [merge_into_text_lines(items) for items in ground_truths]
+        metrics = self._evaluator.evaluate(
+            predictions, line_ground_truths, latencies_ms
+        )
         avg_latency = float(sum(latencies_ms) / len(latencies_ms))
         return AblationExperimentResult(
             experiment_type=experiment_type,
@@ -362,7 +368,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     from src.app.worker import resolve_tesseract_cmd
     from src.detection import HybridCNNTextDetector, build_text_proposal_detector
-    from src.evaluation.dataset import ICDAR2015DatasetLoader
+    from src.evaluation.dataset import (
+        ICDAR2015DatasetLoader,
+        annotations_to_ground_truths,
+    )
     from src.evaluation.metrics import OCREvaluator
     from src.recognition import TesseractTextRecognizer, resolve_ocr_language
 
@@ -383,13 +392,8 @@ def main(argv: list[str] | None = None) -> int:
         image = cv2.imread(str(sample.image_path))
         if image is None:
             continue
-        gt_items = [
-            RecognizedText(box=ann.box, text=ann.transcription, confidence=1.0)
-            for ann in sample.annotations
-            if ann.legible
-        ]
         images.append(image)
-        ground_truths.append(gt_items)
+        ground_truths.append(annotations_to_ground_truths(sample.annotations))
 
     proposal_detector = build_text_proposal_detector()
     detector: BaseTextDetector = (

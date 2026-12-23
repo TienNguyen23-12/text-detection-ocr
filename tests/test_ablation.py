@@ -236,6 +236,26 @@ class AblationRunnerTests(unittest.TestCase):
 
         self.assertAlmostEqual(results[0].metrics.f1_score, 1.0)
 
+    def test_ablation_scores_line_detection_against_word_annotations(self) -> None:
+        runner = AblationRunner(
+            detector=StubTextDetector(),
+            recognizer=StubTextRecognizer(),
+            evaluator=OCREvaluator(iou_threshold=0.5),
+        )
+        images, _ = self._create_sample_batch()
+        words = [
+            RecognizedText(
+                box=BoundingBox(x_min=x_min, y_min=10, x_max=x_min + 60, y_max=54),
+                text=text,
+                confidence=1.0,
+            )
+            for text, x_min in (("HCM", 10), ("UTE", 90))
+        ]
+
+        results = runner.run_ablation(images, [words], configs={"none": []})
+
+        self.assertAlmostEqual(results[0].metrics.f1_score, 1.0)
+
     def test_default_rotation_geometry_matches_rotated_degradation(self) -> None:
         runner = self._create_runner()
         image = np.full((120, 200, 3), 255, dtype=np.uint8)

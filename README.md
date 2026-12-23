@@ -21,6 +21,19 @@ pip install -r requirements.txt
 pip install --group dev
 ```
 
+## Model Files
+
+These files are not stored in Git. Place them at the paths below before running the app or the benchmark:
+
+| File | Used by | Source |
+|---|---|---|
+| Tesseract OCR program | all presets | Tesseract installer; found on `PATH` or in `C:\Program Files\Tesseract-OCR` |
+| `data/models/tessdata/eng.traineddata` | all presets (optional, larger English model) | `tesseract-ocr/tessdata_best` on GitHub |
+| `data/models/frozen_east_text_detection.pb` | preset 4 | link in OpenCV's `samples/dnn/text_detection.py` |
+| `outputs/best_text_cnn.pth` | preset 3 | output of the Kaggle training run |
+
+Check that `outputs/best_text_cnn.pth` exists before measuring preset 3: the detector currently runs with random weights, without an error, when no weights file is given.
+
 ## Code Quality & Tests
 
 Configuration for Ruff and Pytest lives in `pyproject.toml`, and GitHub Actions (`.github/workflows/ci.yml`) automatically runs these checks on every `push` and `pull_request` to `main` and `dev`:
@@ -71,7 +84,24 @@ kaggle kernels output tiennguyen2312/xlas-hcm-ute -p outputs
 
 ```powershell
 python -m src.app.qt_app
-python -m src.evaluation.benchmark
-python -m src.evaluation.ablation
+python -m src.evaluation.benchmark --dataset-dir <dataset folder>
+python -m src.evaluation.ablation --dataset-dir <dataset folder>
 python -m src.pipeline.train_text_cnn
 ```
+
+Without `--dataset-dir`, the benchmark reads the Kaggle paths in `configs/kaggle.yaml`. With it, the benchmark splits the folder again and keeps 20% of the images as the test set.
+
+## Results
+
+Text detection measured on 2026-12-23 at IoU 0.5. Ground truth and predictions are both merged into text lines before matching, and predictions on illegible (`###`) regions are ignored.
+
+| Preset | Precision, 50 FUNSD test forms | Recall | F1 | mAP | F1, 1 sample receipt |
+|---|---|---|---|---|---|
+| 1. Sobel baseline | 0.736 | 0.542 | 0.624 | 0.446 | 0.885 |
+| 2. DIP + Sobel | 0.735 | 0.537 | 0.621 | 0.443 | 0.885 |
+| 3. DIP + Deep CNN (proposed) | 0.696 | 0.689 | 0.692 | 0.605 | **0.991** |
+| 4. DIP + pretrained EAST, 1280x1280 | 0.727 | 0.740 | **0.734** | **0.617** | 0.868 |
+
+DIP preprocessing helps preset 3 most on degraded forms: F1 rises from 0.157 to 0.702 with salt-and-pepper noise and from 0.140 to 0.702 at 8 degrees of rotation. It does not improve detection on clean forms.
+
+The demo uses Canny for preset 2 and 320x320 input for EAST, so its results differ from this table. OCR accuracy has not been measured on a full test set yet.
