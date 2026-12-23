@@ -79,6 +79,45 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         blank = np.full((120, 240, 3), 255, dtype=np.uint8)
         self.assertEqual(ClassicalMorphologyTextDetector().detect(blank), [])
 
+    def test_morph_gradient_and_isodata_variants_find_text_lines(self) -> None:
+        scene = self._build_text_scene()
+        variants = (
+            ("sobel", "isodata"),
+            ("morph_gradient", "otsu"),
+            ("morph_gradient", "isodata"),
+        )
+        for edge_method, threshold_method in variants:
+            with self.subTest(edge=edge_method, threshold=threshold_method):
+                detector = ClassicalMorphologyTextDetector(
+                    edge_method=edge_method, threshold_method=threshold_method
+                )
+                boxes = detector.detect(scene)
+                rows = {round((box.y_min + box.y_max) / 2) // 60 for box in boxes}
+                self.assertEqual(rows, {0, 1})
+
+    def test_morph_gradient_responds_to_horizontal_edges_unlike_sobel_x(self) -> None:
+        image = np.full((60, 120), 240, dtype=np.uint8)
+        image[30:, :] = 20
+        gradient = ClassicalMorphologyTextDetector(edge_method="morph_gradient")
+        sobel = ClassicalMorphologyTextDetector(edge_method="sobel")
+        self.assertGreater(np.count_nonzero(gradient._extract_edge_mask(image)), 0)
+        self.assertEqual(np.count_nonzero(sobel._extract_edge_mask(image)), 0)
+
+    def test_classical_detector_name_identifies_threshold_method(self) -> None:
+        self.assertEqual(ClassicalMorphologyTextDetector().name, "classical_sobel")
+        self.assertEqual(
+            ClassicalMorphologyTextDetector(threshold_method="isodata").name,
+            "classical_sobel_isodata",
+        )
+
+    def test_classical_detector_rejects_unusable_threshold_method(self) -> None:
+        with self.assertRaises(ValueError):
+            ClassicalMorphologyTextDetector(threshold_method="triangle")
+        with self.assertRaises(ValueError):
+            ClassicalMorphologyTextDetector(
+                edge_method="canny", threshold_method="isodata"
+            )
+
     def _build_receipt_like_scene(self, scale: float) -> np.ndarray:
         canvas = np.full((1000, 640, 3), 245, dtype=np.uint8)
         lines = (
