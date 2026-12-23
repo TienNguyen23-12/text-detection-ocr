@@ -101,12 +101,14 @@ Text detection measured on 2026-12-23 at IoU 0.5. Ground truth and predictions a
 
 | Preset | Precision, 50 FUNSD test forms | Recall | F1 | mAP | F1, 1 sample receipt |
 |---|---|---|---|---|---|
-| 1. Sobel baseline | 0.736 | 0.542 | 0.624 | 0.429 | 0.885 |
-| 2. DIP + Sobel | 0.735 | 0.537 | 0.621 | 0.427 | 0.885 |
+| 1. Sobel baseline | 0.749 | 0.599 | 0.666 | 0.480 | 0.885 |
+| 2. DIP + Sobel | **0.751** | 0.597 | 0.665 | 0.480 | 0.885 |
 | 3. DIP + Deep CNN (proposed) | 0.696 | 0.689 | 0.692 | 0.605 | **0.991** |
 | 4. DIP + pretrained EAST, 1280x1280 | 0.727 | 0.740 | **0.734** | **0.617** | 0.868 |
 
-Nearly 80% of the boxes of presets 1 and 2 have confidence 1.0. Boxes with equal confidence count as one step in mAP, so the value does not depend on the image order, but it says little about how well these presets rank their boxes; compare presets by F1. The receipt is a web image that was also used to tune the preprocessing and the detector, so its score is an illustration, not evidence on unseen images.
+Preset 3 finds more lines than the baseline (recall +0.089, 95% interval 0.057 to 0.121) but with lower precision, so its F1 lead of 0.026 is not conclusive (95% interval -0.003 to 0.056). All classical detectors use the same width-to-height limit of 40.
+
+About three quarters of the boxes of presets 1 and 2 have confidence 1.0. Boxes with equal confidence count as one step in mAP, so the value does not depend on the image order, but it says little about how well these presets rank their boxes; compare presets by F1. The receipt is a web image that was also used to tune the preprocessing and the detector, so its score is an illustration, not evidence on unseen images.
 
 DIP preprocessing helps preset 3 most on degraded forms: F1 rises from 0.157 to 0.702 with salt-and-pepper noise and from 0.140 to 0.702 at 8 degrees of rotation. It does not improve detection on clean forms.
 
@@ -116,12 +118,12 @@ The demo uses the same detector settings as this table for still images. Camera 
 
 | Preset | End-to-end CER | CER, matched lines | WER, matched lines | Matched lines read exactly |
 |---|---|---|---|---|
-| 1. Sobel baseline | 0.960 | 0.139 | 0.393 | **0.576** |
-| 2. DIP + Sobel | 0.985 | 0.137 | 0.398 | 0.575 |
+| 1. Sobel baseline | 0.847 | 0.126 | 0.360 | **0.560** |
+| 2. DIP + Sobel | 0.867 | 0.123 | 0.364 | 0.555 |
 | 3. DIP + Deep CNN (proposed) | **0.601** | **0.119** | **0.358** | 0.511 |
 | 4. DIP + pretrained EAST, 1280x1280 | 0.865 | 0.440 | 1.076 | 0.208 |
 
-End-to-end CER also counts missed lines and false boxes. The proposed preset 3 has the lowest value, but 0.601 is still high: missed text adds 0.350, false boxes 0.173 and misread characters 0.078. It loses to EAST on precision, recall, F1 and mAP, has the lowest precision of the four presets, and reads a smaller share of its matched lines exactly than presets 1 and 2.
+End-to-end CER also counts missed lines and false boxes. The proposed preset 3 has the lowest value, 0.246 below the baseline (95% interval 0.152 to 0.335, better on 34 of 50 forms), but 0.601 is still high: missed text adds 0.350, false boxes 0.173 and misread characters 0.078. It loses to EAST on precision, recall, F1 and mAP, has the lowest precision of the four presets, and reads a smaller share of its matched lines exactly than presets 1 and 2.
 
 These numbers need `data/models/tessdata/eng.traineddata`. Without it Tesseract uses its bundled model and the CER changes.
 

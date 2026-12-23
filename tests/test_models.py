@@ -79,6 +79,29 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         blank = np.full((120, 240, 3), 255, dtype=np.uint8)
         self.assertEqual(ClassicalMorphologyTextDetector().detect(blank), [])
 
+    def test_default_and_proposal_detectors_keep_long_text_lines(self) -> None:
+        canvas = np.full((120, 480, 3), 245, dtype=np.uint8)
+        cv2.putText(
+            canvas,
+            "PLEASE RETURN ONE SIGNED COPY OF THIS LETTER",
+            (20, 60),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (20, 20, 20),
+            1,
+        )
+        detectors = {
+            "default": ClassicalMorphologyTextDetector(),
+            "proposal": build_text_proposal_detector(min_letter_height=0),
+        }
+        for label, detector in detectors.items():
+            with self.subTest(detector=label):
+                widest = max(
+                    (box.width / box.height for box in detector.detect(canvas)),
+                    default=0.0,
+                )
+                self.assertGreater(widest, 25.0)
+
     def test_morph_gradient_and_isodata_variants_find_text_lines(self) -> None:
         scene = self._build_text_scene()
         variants = (

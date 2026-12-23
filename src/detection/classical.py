@@ -42,7 +42,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         min_area: int = 120,
         max_area_ratio: float = 0.85,
         min_aspect_ratio: float = 0.5,
-        max_aspect_ratio: float = 20.0,
+        max_aspect_ratio: float = 40.0,
         nms_threshold: float = 0.4,
         suppress_border_lines: bool = False,
         open_kernel_size: tuple[int, int] = (3, 3),
@@ -804,7 +804,6 @@ def build_text_proposal_detector(
         min_area=45,
         max_area_ratio=0.35,
         min_aspect_ratio=0.18,
-        max_aspect_ratio=40.0,
         suppress_border_lines=True,
         min_letter_height=min_letter_height,
     )
