@@ -91,6 +91,10 @@ class HybridCNNTextDetector(BaseTextDetector):
             raise ValueError("confidence_threshold must be in [0.0, 1.0]")
         if roi_padding_px < 0:
             raise ValueError("roi_padding_px must be >= 0")
+        if model is None and weights_path is None:
+            raise FileNotFoundError(
+                "CNN weights not found. Select best_text_cnn.pth or pass a model"
+            )
 
         self._proposal_detector = (
             proposal_detector

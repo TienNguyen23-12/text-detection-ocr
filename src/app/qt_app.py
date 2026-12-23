@@ -27,6 +27,7 @@ from src.core.models import PipelineResult, PipelineStageArtifact, RecognizedTex
 from src.pipeline.feedback_sync import (
     FeedbackRetrainWorkflow,
     FeedbackWorkflowResult,
+    KaggleSyncConfig,
     SyncActionResult,
 )
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
@@ -462,6 +463,13 @@ class MainWindow(_WindowBase):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.addWidget(QLabel("Kết quả nhận dạng chữ (OCR)"))
 
+        self.ocr_error_label = QLabel()
+        self.ocr_error_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.ocr_error_label.setWordWrap(True)
+        self.ocr_error_label.setStyleSheet("color: #e74c3c; font-weight: bold;")
+        self.ocr_error_label.hide()
+        right_layout.addWidget(self.ocr_error_label)
+
         self.results_table = QTableWidget(0, 4)
         self.results_table.setHorizontalHeaderLabels(
             ["STT", "Văn bản", "Độ tin cậy", "Tọa độ (x1, y1, x2, y2)"]
@@ -515,6 +523,7 @@ class MainWindow(_WindowBase):
     def _connect_worker_signals(self, worker: PipelineWorker) -> None:
         worker.preview_ready.connect(self._on_preview_ready)
         worker.result_ready.connect(self._on_result_ready)
+        worker.recognition_error_changed.connect(self._on_recognition_error_changed)
         worker.status_changed.connect(self.statusBar().showMessage)
         worker.error_occurred.connect(self._on_worker_error)
         worker.stream_finished.connect(self._on_stream_finished)
@@ -731,6 +740,10 @@ class MainWindow(_WindowBase):
         self._populate_results_table(result)
         self._populate_intermediate_strip(extract_display_artifacts(result))
 
+    def _on_recognition_error_changed(self, message: str) -> None:
+        self.ocr_error_label.setText(f"Lỗi OCR: {message}" if message else "")
+        self.ocr_error_label.setVisible(bool(message))
+
     def _on_worker_error(self, message: str) -> None:
         self.statusBar().showMessage(f"Lỗi: {message}")
 
@@ -857,8 +870,7 @@ class MainWindow(_WindowBase):
         if self._feedback_workflow is None:
             self.feedback_status_label.setText("Học lại: Chưa cấu hình")
             return
-        state = self._feedback_workflow.store.get_sync_state()
-        pending = int(state.get("pending_samples", 0))
+        pending = self._feedback_workflow.pending_samples
         threshold = self._feedback_workflow.config.batch_sync_threshold
         self.feedback_status_label.setText(f"Chờ đồng bộ: {pending}/{threshold}")
 
@@ -913,9 +925,33 @@ class MainWindow(_WindowBase):
             action="save",
             result=self._last_result,
             detections_override=detections_override,
+            upload_approved=self._approve_batch_upload(self._feedback_workflow),
             parent=self,
         )
         self._start_feedback_worker(worker)
+
+    def _approve_batch_upload(self, workflow: FeedbackRetrainWorkflow) -> bool:
+        pending_after_save = workflow.pending_samples + 1
+        return workflow.needs_batch_sync(pending_after_save) and self._confirm_upload(
+            workflow.config, pending_after_save
+        )
+
+    def _confirm_upload(self, config: KaggleSyncConfig, sample_count: int) -> bool:
+        lines = [
+            f"Có {sample_count} mẫu học lại chưa tải lên Kaggle.",
+            f"Tải ảnh và nội dung chữ lên {config.dataset_slug}?",
+        ]
+        if config.auto_trigger_training and config.kernel_dir is not None:
+            lines.append("Kaggle cũng sẽ bắt đầu huấn luyện lại mô hình.")
+        lines.append("Nếu chọn No, các mẫu vẫn được giữ trên máy.")
+        answer = QMessageBox.question(
+            self,
+            "Tải mẫu học lại lên Kaggle",
+            "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def _pull_latest_weights(self) -> None:
         if self._feedback_workflow is None:
@@ -978,10 +1014,16 @@ class MainWindow(_WindowBase):
         self._stop_feedback_worker()
         if self._feedback_workflow is not None:
             try:
-                self._feedback_workflow.flush_pending_on_exit()
+                self._offer_upload_on_exit(self._feedback_workflow)
             except Exception:
                 pass
         super().closeEvent(event)
+
+    def _offer_upload_on_exit(self, workflow: FeedbackRetrainWorkflow) -> None:
+        if workflow.needs_exit_sync() and self._confirm_upload(
+            workflow.config, workflow.pending_samples
+        ):
+            workflow.flush_pending_on_exit()
 
 
 def main() -> int:
