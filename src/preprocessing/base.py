@@ -33,6 +33,8 @@ class LuminancePreprocessor(BasePreprocessor):
         hue, saturation, intensity = bgr_to_hsi(bgr)
         intensity_u8 = ensure_uint8(intensity * 255.0)
         processed_u8 = ensure_uint8(self._process_luminance(intensity_u8))
+        if np.array_equal(processed_u8, intensity_u8):
+            return bgr
         return hsi_to_bgr(hue, saturation, to_float32(processed_u8) / 255.0)
 
     @abstractmethod

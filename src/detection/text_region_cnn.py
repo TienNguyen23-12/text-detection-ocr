@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 
@@ -74,6 +74,8 @@ class TextRegionCNN(_ModuleBase):
 
 
 class HybridCNNTextDetector(BaseTextDetector):
+    _NEGLIGIBLE_WEIGHT_MAGNITUDE: ClassVar[float] = 1e-30
+
     def __init__(
         self,
         proposal_detector: BaseTextDetector | None = None,
@@ -218,3 +220,10 @@ class HybridCNNTextDetector(BaseTextDetector):
             else checkpoint
         )
         self._model.load_state_dict(state_dict)
+        self._zero_negligible_weights()
+
+    def _zero_negligible_weights(self) -> None:
+        with torch.no_grad():
+            for parameter in self._model.parameters():
+                negligible = parameter.abs() < self._NEGLIGIBLE_WEIGHT_MAGNITUDE
+                parameter.masked_fill_(negligible, 0.0)

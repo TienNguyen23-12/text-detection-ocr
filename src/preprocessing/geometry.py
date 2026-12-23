@@ -10,6 +10,38 @@ from src.core.image_utils import (
 from src.core.interfaces import BasePreprocessor
 
 
+class ResizeLongSidePreprocessor(BasePreprocessor):
+    def __init__(self, max_long_side: int = 1200) -> None:
+        if max_long_side <= 0:
+            raise ValueError(f"max_long_side must be > 0, got {max_long_side}")
+        self._max_long_side = max_long_side
+
+    @property
+    def name(self) -> str:
+        return "resize"
+
+    def process(self, image: np.ndarray) -> np.ndarray:
+        return self.process_with_transform(image)[0]
+
+    def process_with_transform(
+        self, image: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        validate_image(image)
+        height, width = image.shape[:2]
+        long_side = max(height, width)
+        if long_side <= self._max_long_side:
+            return ensure_uint8(image).copy(), None
+
+        scale = self._max_long_side / long_side
+        new_width = max(1, round(width * scale))
+        new_height = max(1, round(height * scale))
+        resized = cv2.resize(
+            ensure_uint8(image), (new_width, new_height), interpolation=cv2.INTER_AREA
+        )
+        transform = np.diag([new_width / width, new_height / height, 1.0])
+        return resized, transform
+
+
 class DeskewPreprocessor(BasePreprocessor):
     def __init__(self, min_angle_deg: float = 0.5, max_angle_deg: float = 45.0) -> None:
         if min_angle_deg < 0.0 or max_angle_deg <= min_angle_deg:

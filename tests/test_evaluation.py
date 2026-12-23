@@ -2,6 +2,7 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -11,6 +12,9 @@ from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
 from src.evaluation.benchmark import (
     BenchmarkRunner,
     build_default_benchmark_pipelines,
+)
+from src.evaluation.benchmark import (
+    main as benchmark_main,
 )
 from src.evaluation.dataset import DatasetSample, TextAnnotation
 from src.evaluation.metrics import (
@@ -144,6 +148,90 @@ class OCREvaluatorTests(unittest.TestCase):
         self.assertAlmostEqual(metrics.character_error_rate, 0.2, places=5)
         self.assertAlmostEqual(metrics.word_error_rate, 1.0, places=5)
         self.assertAlmostEqual(compute_box_iou(gt_box_1, pred_fp), 0.0, places=5)
+
+    def test_end_to_end_cer_counts_missed_and_spurious_text(self) -> None:
+        evaluator = OCREvaluator(iou_threshold=0.5)
+        gt_box_1 = BoundingBox(x_min=10, y_min=10, x_max=60, y_max=40)
+        gt_box_2 = BoundingBox(x_min=80, y_min=10, x_max=140, y_max=40)
+        pred_tp = BoundingBox(x_min=12, y_min=10, x_max=60, y_max=40, confidence=0.9)
+        pred_fp = BoundingBox(x_min=10, y_min=70, x_max=60, y_max=100, confidence=0.6)
+        gt = [
+            [
+                RecognizedText(box=gt_box_1, text="HELLO", confidence=1.0),
+                RecognizedText(box=gt_box_2, text="WORLD", confidence=1.0),
+            ]
+        ]
+        pred = [
+            [
+                RecognizedText(box=pred_tp, text="HELO", confidence=0.9),
+                RecognizedText(box=pred_fp, text="NOISE", confidence=0.6),
+            ]
+        ]
+
+        metrics = evaluator.evaluate(pred, gt, latencies_ms=[100.0])
+
+        self.assertAlmostEqual(metrics.character_error_rate, 0.2, places=5)
+        self.assertAlmostEqual(metrics.end_to_end_cer, 1.1, places=5)
+
+    def test_end_to_end_cer_is_zero_for_perfect_predictions(self) -> None:
+        box = BoundingBox(x_min=10, y_min=10, x_max=80, y_max=40, confidence=0.9)
+        gt = [[RecognizedText(box=box, text="HCMUTE", confidence=1.0)]]
+        pred = [[RecognizedText(box=box, text="hcmute", confidence=0.9)]]
+
+        metrics = OCREvaluator().evaluate(pred, gt, latencies_ms=[10.0])
+
+        self.assertAlmostEqual(metrics.end_to_end_cer, 0.0, places=5)
+
+    def test_map_sweep_penalises_loose_boxes(self) -> None:
+        gt_box = BoundingBox(x_min=0, y_min=0, x_max=100, y_max=10)
+        loose_box = BoundingBox(x_min=0, y_min=0, x_max=68, y_max=10, confidence=0.9)
+        gt = [[RecognizedText(box=gt_box, text="A", confidence=1.0)]]
+        pred = [[RecognizedText(box=loose_box, text="A", confidence=0.9)]]
+
+        metrics = OCREvaluator(iou_threshold=0.5).evaluate(pred, gt, [10.0])
+
+        self.assertAlmostEqual(metrics.mean_average_precision, 1.0, places=5)
+        self.assertAlmostEqual(metrics.map_at_75, 0.0, places=5)
+        self.assertAlmostEqual(metrics.map_50_95, 0.4, places=5)
+
+    def test_benchmark_main_splits_dataset_dir_with_project_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "images").mkdir()
+            (root / "gt").mkdir()
+            for index in range(10):
+                image = np.full((40, 80, 3), 200, dtype=np.uint8)
+                cv2.imwrite(str(root / "images" / f"img_{index}.png"), image)
+                (root / "gt" / f"gt_img_{index}.txt").write_text(
+                    "5,5,60,5,60,25,5,25,WORD\n", encoding="utf-8"
+                )
+            with (
+                patch(
+                    "src.evaluation.benchmark.build_default_benchmark_pipelines",
+                    return_value={},
+                ),
+                patch(
+                    "src.evaluation.benchmark.BenchmarkRunner.run_suite",
+                    return_value=[],
+                ) as run_suite,
+            ):
+                exit_code = benchmark_main(["--dataset-dir", str(root)])
+
+        evaluated = run_suite.call_args.kwargs["samples"]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(evaluated), 2)
+        self.assertEqual({sample.split for sample in evaluated}, {"test"})
+
+    def test_benchmark_main_refuses_empty_test_split(self) -> None:
+        with (
+            patch("src.evaluation.benchmark.load_merged_config", return_value={}),
+            patch(
+                "src.evaluation.benchmark.ICDAR2015DatasetLoader.load_splits_from_config",
+                return_value=([object()], [object()], []),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            benchmark_main([])
 
     def test_evaluate_rejects_mismatched_lengths(self) -> None:
         evaluator = OCREvaluator()

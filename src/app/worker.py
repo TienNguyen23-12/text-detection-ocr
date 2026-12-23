@@ -21,6 +21,7 @@ from src.detection import (
     ClassicalMorphologyTextDetector,
     HybridCNNTextDetector,
     OpenCVEastTextDetector,
+    build_text_proposal_detector,
 )
 from src.pipeline.config_loader import load_merged_config
 from src.pipeline.feedback_sync import (
@@ -78,6 +79,12 @@ def extract_display_artifacts(result: PipelineResult) -> list[PipelineStageArtif
         if artifact.stage_name.startswith(("preprocess:", "detection:")):
             stages.append(artifact)
     return stages
+
+
+def format_stage_caption(artifact: PipelineStageArtifact) -> str:
+    if artifact.metadata.get("unchanged") == 1:
+        return f"{artifact.stage_name} (không đổi)"
+    return artifact.stage_name
 
 
 def resize_frame_for_stream(frame: np.ndarray, max_width: int = 640) -> np.ndarray:
@@ -184,6 +191,10 @@ class PipelineFactory:
         Path("outputs/best_text_cnn.pth"),
         Path("outputs/train_text_cnn/best_text_cnn.pth"),
     )
+    DEFAULT_CHARACTER_CNN_WEIGHTS: ClassVar[tuple[Path, ...]] = (
+        Path("outputs/best_character_cnn.pth"),
+        Path("data/models/best_character_cnn.pth"),
+    )
     DEFAULT_EAST_MODELS: ClassVar[tuple[Path, ...]] = (
         Path("outputs/frozen_east_text_detection.pb"),
         Path("data/models/frozen_east_text_detection.pb"),
@@ -196,6 +207,13 @@ class PipelineFactory:
     @classmethod
     def find_default_cnn_weights(cls) -> Path | None:
         for candidate in cls.DEFAULT_CNN_WEIGHTS:
+            if candidate.is_file():
+                return candidate
+        return None
+
+    @classmethod
+    def find_default_character_cnn_weights(cls) -> Path | None:
+        for candidate in cls.DEFAULT_CHARACTER_CNN_WEIGHTS:
             if candidate.is_file():
                 return candidate
         return None
@@ -221,7 +239,15 @@ class PipelineFactory:
         disable_dawg: bool = True,
     ) -> BaseTextRecognizer:
         if recognizer_kind == "character_cnn":
-            return CharacterCNNRecognizer()
+            weights_path = self.find_default_character_cnn_weights()
+            if weights_path is None:
+                raise FileNotFoundError(
+                    "Character CNN weights not found: expected "
+                    + " or ".join(
+                        str(path) for path in self.DEFAULT_CHARACTER_CNN_WEIGHTS
+                    )
+                )
+            return CharacterCNNRecognizer(weights_path=weights_path)
         if recognizer_kind != "tesseract":
             raise ValueError(f"Unsupported recognizer_kind: {recognizer_kind}")
 
@@ -260,18 +286,7 @@ class PipelineFactory:
                 if cnn_weights_path is not None
                 else self.find_default_cnn_weights()
             )
-            proposal_detector = ClassicalMorphologyTextDetector(
-                edge_method="blackhat_sobel",
-                morph_kernel_size=(15, 1),
-                open_kernel_size=(2, 2),
-                min_width=5,
-                min_height=8,
-                min_area=45,
-                max_area_ratio=0.35,
-                min_aspect_ratio=0.18,
-                max_aspect_ratio=40.0,
-                suppress_border_lines=True,
-            )
+            proposal_detector = build_text_proposal_detector()
             return HybridCNNTextDetector(
                 proposal_detector=proposal_detector,
                 weights_path=resolved_weights,
