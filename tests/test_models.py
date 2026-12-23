@@ -80,10 +80,10 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         self.assertEqual(ClassicalMorphologyTextDetector().detect(blank), [])
 
     def test_default_and_proposal_detectors_keep_long_text_lines(self) -> None:
-        canvas = np.full((120, 480, 3), 245, dtype=np.uint8)
+        canvas = np.full((120, 1190, 3), 245, dtype=np.uint8)
         cv2.putText(
             canvas,
-            "PLEASE RETURN ONE SIGNED COPY OF THIS LETTER",
+            "PLEASE RETURN ONE SIGNED COPY OF THIS LETTER TO THE OFFICE BY NEXT WEEK",
             (20, 60),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
@@ -100,7 +100,43 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
                     (box.width / box.height for box in detector.detect(canvas)),
                     default=0.0,
                 )
-                self.assertGreater(widest, 25.0)
+                self.assertGreater(widest, 42.0)
+
+    def test_proposal_detector_separates_lines_joined_by_thin_strokes(self) -> None:
+        canvas = np.full((400, 520, 3), 245, dtype=np.uint8)
+        lines = (
+            "PLEASE RETURN ONE SIGNED COPY OF THIS FORM",
+            "TODAY",
+            "PLEASE KEEP THE OTHER COPY FOR YOUR FILES",
+            "THANKS",
+        )
+        baselines = [60 + index * 24 for index in range(len(lines))]
+        for text, baseline in zip(lines, baselines, strict=True):
+            cv2.putText(
+                canvas,
+                text,
+                (20, baseline),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (20, 20, 20),
+                1,
+            )
+        for baseline in baselines[:-1]:
+            for stroke_x in (34, 60):
+                cv2.line(
+                    canvas,
+                    (stroke_x, baseline - 2),
+                    (stroke_x + 1, baseline + 14),
+                    (20, 20, 20),
+                    1,
+                )
+
+        boxes = build_text_proposal_detector(min_letter_height=0).detect(canvas)
+        lines_per_box = [
+            sum(box.y_min < baseline - 5 < box.y_max for baseline in baselines)
+            for box in boxes
+        ]
+        self.assertEqual(lines_per_box, [1, 1, 1, 1])
 
     def test_morph_gradient_and_isodata_variants_find_text_lines(self) -> None:
         scene = self._build_text_scene()

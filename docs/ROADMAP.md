@@ -178,24 +178,26 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 
 | Cấu hình | P / R / F1, 50 biểu mẫu FUNSD test | F1, 1 hóa đơn mẫu |
 | :--- | :--- | :--- |
-| 1. Baseline Sobel | 0,749 / 0,599 / 0,666 | 0,885 |
-| 2. DIP + Sobel | **0,751** / 0,597 / 0,665 | 0,885 |
-| 3. DIP + Deep CNN | 0,696 / 0,689 / 0,692 | **0,991** |
-| 4. DIP + EAST `.pb` | 0,727 / 0,740 / **0,734** | 0,868 |
+| 1. Baseline Sobel | 0,751 / 0,608 / 0,672 | 0,885 |
+| 2. DIP + Sobel | **0,753** / 0,607 / 0,672 | 0,885 |
+| 3. DIP + Deep CNN | 0,717 / **0,777** / **0,746** | **0,991** |
+| 4. DIP + EAST `.pb` | 0,727 / 0,740 / 0,734 | 0,868 |
 
-- **Độ bền của cấu hình 3 trên 50 biểu mẫu** (không DIP → có DIP): muối tiêu 0,157 → 0,702; nghiêng 8° 0,140 → 0,702; các điều kiện khác DIP không cải thiện (nhiễu Gauss 0,700 → 0,674).
+- **Độ bền của cấu hình 3 trên 50 biểu mẫu** (không DIP → có DIP): muối tiêu 0,228 → 0,747; nghiêng 8° 0,158 → 0,754; các điều kiện khác DIP không cải thiện (nhiễu Gauss 0,749 → 0,736, chưa đủ chắc).
 - **Kết quả đọc chữ ngày 2026-12-23**, 50 biểu mẫu FUNSD test (cần `data/models/tessdata/eng.traineddata`):
 
 | Cấu hình | CER đầu-cuối | CER dòng đã khớp | Tỉ lệ dòng khớp đọc đúng hết |
 | :--- | :--- | :--- | :--- |
-| 1. Baseline Sobel | 0,847 | 0,126 | **0,560** |
-| 2. DIP + Sobel | 0,867 | 0,123 | 0,555 |
-| 3. DIP + Deep CNN | **0,601** | **0,119** | 0,511 |
+| 1. Baseline Sobel | 0,814 | 0,119 | **0,559** |
+| 2. DIP + Sobel | 0,833 | **0,117** | 0,552 |
+| 3. DIP + Deep CNN | **0,474** | 0,129 | 0,482 |
 | 4. DIP + EAST `.pb` | 0,865 | 0,440 | 0,208 |
 
-- **Cấu hình 3 so với baseline**: recall cao hơn 0,089 và CER đầu-cuối thấp hơn 0,246, cả hai chắc chắn; F1 chỉ hơn 0,026 và chưa đủ chắc (khoảng tin cậy 95%: −0,003 đến 0,056).
-- **Cấu hình 3 thua ở đâu**: thua EAST ở precision, recall, F1 và mAP; precision thấp nhất trong 4 cấu hình; tỉ lệ dòng đọc đúng hết thấp hơn cấu hình 1 và 2. CER đầu-cuối 0,601 gồm chữ bỏ sót 0,350, khung thừa 0,173 và đọc sai 0,078.
-- **Ablation tìm khung của cấu hình 3 trên 7 loại ảnh** (bảng đầy đủ trong `README.md`): bỏ chỉnh nghiêng thì F1 ảnh nghiêng còn 0,140; bỏ khôi phục thích nghi thì F1 ảnh muối tiêu còn 0,158; flat-field không đổi điểm nào, CLAHE đổi F1 nhiều nhất 0,001; lọc Wiener chỉ có lợi với ảnh mờ chuyển động (0,635 → 0,661) và làm hỏng các loại còn lại. Không đánh giá được bước resize vì mọi biểu mẫu chỉ dài 1000 px.
+- **Cấu hình 3 so với baseline**: recall cao hơn 0,169, F1 cao hơn 0,074 (khoảng tin cậy 95%: 0,042 đến 0,107) và CER đầu-cuối thấp hơn 0,340, cả ba đều chắc chắn.
+- **Cấu hình 3 so với EAST**: recall cao hơn 0,038 (0,006 đến 0,068); F1 hơn 0,013 nhưng chưa đủ chắc (−0,030 đến 0,053) nên chỉ được nói là ngang nhau.
+- **Cấu hình 3 thua ở đâu**: precision thấp nhất trong 4 cấu hình; CER và tỉ lệ đọc đúng hết trên dòng đã khớp kém cấu hình 1 và 2 một chút. CER đầu-cuối 0,474 gồm chữ bỏ sót 0,181, khung thừa 0,188 và đọc sai 0,106.
+- **Tách khối dính nhiều dòng** (`_separate_stacked_lines`, phép mở 24×1) và nâng giới hạn rộng/cao từ 40 lên 60: F1 của cấu hình 3 tăng từ 0,692 lên 0,746, CER đầu-cuối giảm từ 0,601 còn 0,474. Các giá trị được chọn trên biểu mẫu training.
+- **Ablation tìm khung của cấu hình 3 trên 7 loại ảnh** (bảng đầy đủ trong `README.md`): bỏ chỉnh nghiêng thì F1 ảnh nghiêng còn 0,159; bỏ khôi phục thích nghi thì F1 ảnh muối tiêu còn 0,229; flat-field không đổi điểm nào, CLAHE đổi F1 nhiều nhất 0,002; lọc Wiener chỉ có lợi với ảnh mờ chuyển động (0,706 → 0,728) và làm hỏng các loại còn lại. Không đánh giá được bước resize vì mọi biểu mẫu chỉ dài 1000 px.
 - **Còn lại**: chạy benchmark có OCR trên phần test của hóa đơn; đo bước resize trên ảnh dài hơn 1200 px; xuất ma trận nhầm lẫn của CNN.
 
 ---
