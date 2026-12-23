@@ -1,4 +1,5 @@
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -813,6 +814,24 @@ class RecognizerAndClassifierTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "torch is not installed")
 class DeepCNNModelTests(unittest.TestCase):
+    def test_loading_weights_zeroes_only_negligible_values(self) -> None:
+        import torch
+
+        source = TextRegionCNN()
+        with torch.no_grad():
+            source.classifier[1].weight[0, 0] = 1e-40
+            source.classifier[1].weight[0, 1] = 0.25
+            source.classifier[1].weight[0, 2] = -1e-6
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            weights_path = Path(tmp_dir) / "weights.pth"
+            torch.save({"model_state_dict": source.state_dict()}, weights_path)
+            detector = HybridCNNTextDetector(weights_path=weights_path)
+
+        loaded = detector._model.classifier[1].weight.detach()
+        self.assertEqual(float(loaded[0, 0]), 0.0)
+        self.assertEqual(float(loaded[0, 1]), 0.25)
+        self.assertAlmostEqual(float(loaded[0, 2]), -1e-6, places=12)
+
     def test_text_region_cnn_forward_and_hybrid_detector_pipeline(self) -> None:
         import torch
 
