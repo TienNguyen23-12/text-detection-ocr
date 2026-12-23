@@ -32,7 +32,7 @@ These files are not stored in Git. Place them at the paths below before running 
 | `data/models/frozen_east_text_detection.pb` | preset 4 | link in OpenCV's `samples/dnn/text_detection.py` |
 | `outputs/best_text_cnn.pth` | preset 3 | output of the Kaggle training run |
 
-Check that `outputs/best_text_cnn.pth` exists before measuring preset 3: the detector currently runs with random weights, without an error, when no weights file is given.
+Check that `outputs/best_text_cnn.pth` exists before measuring preset 3: without it the demo reports the missing file, but the benchmark skips preset 3 without a message.
 
 ## Code Quality & Tests
 
@@ -104,4 +104,4 @@ Text detection measured on 2026-12-23 at IoU 0.5. Ground truth and predictions a
 
 DIP preprocessing helps preset 3 most on degraded forms: F1 rises from 0.157 to 0.702 with salt-and-pepper noise and from 0.140 to 0.702 at 8 degrees of rotation. It does not improve detection on clean forms.
 
-The demo uses Canny for preset 2 and 320x320 input for EAST, so its results differ from this table. OCR accuracy has not been measured on a full test set yet.
+The demo uses the same detector settings as this table for still images. Camera and video run EAST at 320x320 to stay responsive, so preset 4 misses more small text there. OCR accuracy has not been measured on a full test set yet.

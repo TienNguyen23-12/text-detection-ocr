@@ -462,6 +462,13 @@ class MainWindow(_WindowBase):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.addWidget(QLabel("Kết quả nhận dạng chữ (OCR)"))
 
+        self.ocr_error_label = QLabel()
+        self.ocr_error_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.ocr_error_label.setWordWrap(True)
+        self.ocr_error_label.setStyleSheet("color: #e74c3c; font-weight: bold;")
+        self.ocr_error_label.hide()
+        right_layout.addWidget(self.ocr_error_label)
+
         self.results_table = QTableWidget(0, 4)
         self.results_table.setHorizontalHeaderLabels(
             ["STT", "Văn bản", "Độ tin cậy", "Tọa độ (x1, y1, x2, y2)"]
@@ -515,6 +522,7 @@ class MainWindow(_WindowBase):
     def _connect_worker_signals(self, worker: PipelineWorker) -> None:
         worker.preview_ready.connect(self._on_preview_ready)
         worker.result_ready.connect(self._on_result_ready)
+        worker.recognition_error_changed.connect(self._on_recognition_error_changed)
         worker.status_changed.connect(self.statusBar().showMessage)
         worker.error_occurred.connect(self._on_worker_error)
         worker.stream_finished.connect(self._on_stream_finished)
@@ -730,6 +738,10 @@ class MainWindow(_WindowBase):
             self._show_overlay_view()
         self._populate_results_table(result)
         self._populate_intermediate_strip(extract_display_artifacts(result))
+
+    def _on_recognition_error_changed(self, message: str) -> None:
+        self.ocr_error_label.setText(f"Lỗi OCR: {message}" if message else "")
+        self.ocr_error_label.setVisible(bool(message))
 
     def _on_worker_error(self, message: str) -> None:
         self.statusBar().showMessage(f"Lỗi: {message}")

@@ -663,7 +663,9 @@ class HybridDetectorReloadTests(unittest.TestCase):
                     param.fill_(0.125)
             torch.save({"model_state_dict": source_model.state_dict()}, weights_path)
 
-            detector = HybridCNNTextDetector(patch_size=(32, 64), device="cpu")
+            detector = HybridCNNTextDetector(
+                model=TextRegionCNN(input_size=(32, 64)), device="cpu"
+            )
             detector.reload_weights(weights_path)
 
             first_param = next(detector._model.parameters())

@@ -9,7 +9,12 @@ from typing import Any, ClassVar
 import cv2
 import numpy as np
 
-from src.core.image_utils import draw_ocr_overlay, ensure_uint8, validate_image
+from src.core.image_utils import (
+    draw_ocr_overlay,
+    ensure_uint8,
+    map_detections_to_source_frame,
+    validate_image,
+)
 from src.core.interfaces import BasePreprocessor, BaseTextDetector, BaseTextRecognizer
 from src.core.models import (
     BoundingBox,
@@ -23,6 +28,7 @@ from src.detection import (
     OpenCVEastTextDetector,
     build_text_proposal_detector,
 )
+from src.evaluation.benchmark import EAST_INPUT_SIZE
 from src.pipeline.config_loader import load_merged_config
 from src.pipeline.feedback_sync import (
     FeedbackRetrainWorkflow,
@@ -47,6 +53,8 @@ except ModuleNotFoundError:
     pyqtSignal = None
 
 _ThreadBase = QThread if QThread is not None else object
+
+EAST_LIVE_INPUT_SIZE = 320
 
 
 def _require_pyqt6() -> None:
@@ -146,6 +154,11 @@ class SafeRecognizerWrapper(BaseTextRecognizer):
     def last_error(self) -> str | None:
         return self._last_error
 
+    def take_last_error(self) -> str | None:
+        error = self._last_error
+        self._last_error = None
+        return error
+
     def recognize(self, roi_image: np.ndarray) -> tuple[str, float]:
         try:
             return self._primary.recognize(roi_image)
@@ -169,9 +182,9 @@ class PipelineFactory:
         ),
         PipelinePresetSpec(
             key="dip_classical",
-            label="2. DIP + Cổ Điển (HSI-I + Canny + OCR)",
+            label="2. DIP + Cổ Điển (HSI-I + Sobel + OCR)",
             uses_dip=True,
-            detector_kind="classical_canny",
+            detector_kind="classical_sobel",
         ),
         PipelinePresetSpec(
             key="dip_deep_cnn",
@@ -274,12 +287,6 @@ class PipelineFactory:
     ) -> BaseTextDetector:
         if detector_kind == "classical_sobel":
             return ClassicalMorphologyTextDetector(edge_method="sobel")
-        if detector_kind == "classical_canny":
-            return ClassicalMorphologyTextDetector(
-                edge_method="canny",
-                canny_low=50,
-                canny_high=150,
-            )
         if detector_kind == "hybrid_cnn":
             resolved_weights = (
                 cnn_weights_path
@@ -304,6 +311,8 @@ class PipelineFactory:
                 )
             return OpenCVEastTextDetector(
                 model_path=resolved_east or Path("frozen_east_text_detection.pb"),
+                input_width=EAST_INPUT_SIZE,
+                input_height=EAST_INPUT_SIZE,
                 net=east_net,
             )
         raise ValueError(f"Unsupported detector_kind: {detector_kind}")
@@ -347,8 +356,8 @@ class PipelineFactory:
             recognizer=recognizer,
             roi_preprocessors=roi_preprocessors,
             roi_padding_px=4,
-            roi_padding_x=6,
-            roi_padding_y=2,
+            roi_padding_x=6 if preset.uses_dip else None,
+            roi_padding_y=4 if preset.uses_dip else None,
             overlay_label_mode=overlay_label_mode,
             ocr_skip_stages=DEFAULT_OCR_SKIP_STAGES if preset.uses_dip else (),
         )
@@ -358,6 +367,7 @@ class PipelineWorker(_ThreadBase):
     if pyqtSignal is not None:
         preview_ready = pyqtSignal(object, float)
         result_ready = pyqtSignal(object, float)
+        recognition_error_changed = pyqtSignal(str)
         status_changed = pyqtSignal(str)
         error_occurred = pyqtSignal(str)
         stream_finished = pyqtSignal()
@@ -435,6 +445,12 @@ class PipelineWorker(_ThreadBase):
         with self._lock:
             return self._pipeline
 
+    def _emit_recognition_error(self, pipeline: TextDetectionOCRPipeline) -> None:
+        recognizer = getattr(pipeline, "_recognizer", None)
+        take_error = getattr(recognizer, "take_last_error", None)
+        error = take_error() if callable(take_error) else None
+        self.recognition_error_changed.emit(error or "")
+
     def _run_single_image(self, image: np.ndarray) -> None:
         try:
             self.status_changed.emit("Đang xử lý ảnh...")
@@ -445,6 +461,7 @@ class PipelineWorker(_ThreadBase):
                 return
             fps = 1000.0 / max(1.0, result.elapsed_ms)
             self.result_ready.emit(result, fps)
+            self._emit_recognition_error(pipeline)
             self.status_changed.emit("Đã xử lý xong ảnh.")
         except Exception as exc:
             self.error_occurred.emit(str(exc))
@@ -461,10 +478,13 @@ class PipelineWorker(_ThreadBase):
         self,
         base_pipeline: TextDetectionOCRPipeline,
     ) -> TextDetectionOCRPipeline:
+        detector = base_pipeline._detector
+        if isinstance(detector, OpenCVEastTextDetector):
+            detector = detector.with_input_size(EAST_LIVE_INPUT_SIZE)
         return TextDetectionOCRPipeline(
             preprocessors=list(base_pipeline._preprocessors),
             detector=TopKDetectorWrapper(
-                base_pipeline._detector,
+                detector,
                 max_boxes=self._stream_max_boxes,
             ),
             recognizer=base_pipeline._recognizer,
@@ -485,6 +505,7 @@ class PipelineWorker(_ThreadBase):
         self.status_changed.emit(f"Đang phát trực tiếp từ nguồn: {source}")
         latest_detections: list[RecognizedText] = []
         pending_future: Future[PipelineResult] | None = None
+        stream_pipeline = self._build_stream_pipeline(self._get_pipeline())
         last_ocr_submit = 0.0
         ema_fps = 0.0
         prev_tick = perf_counter()
@@ -510,8 +531,13 @@ class PipelineWorker(_ThreadBase):
                 if pending_future is not None and pending_future.done():
                     try:
                         ocr_result = pending_future.result()
-                        latest_detections = ocr_result.detections
+                        latest_detections = map_detections_to_source_frame(
+                            ocr_result.detections,
+                            ocr_result.source_to_preprocessed,
+                            (frame.shape[1], frame.shape[0]),
+                        )
                         self.result_ready.emit(ocr_result, ema_fps)
+                        self._emit_recognition_error(stream_pipeline)
                     except Exception as exc:
                         self.error_occurred.emit(str(exc))
                     pending_future = None
