@@ -53,6 +53,16 @@ class OpenCVEastTextDetector(BaseTextDetector):
     def name(self) -> str:
         return "opencv_east"
 
+    def with_input_size(self, input_size: int) -> "OpenCVEastTextDetector":
+        return OpenCVEastTextDetector(
+            model_path=self._model_path,
+            input_width=input_size,
+            input_height=input_size,
+            confidence_threshold=self._confidence_threshold,
+            nms_threshold=self._nms_threshold,
+            net=self._net,
+        )
+
     def detect(self, image: np.ndarray) -> list[BoundingBox]:
         bgr = ensure_bgr(image)
         orig_height, orig_width = bgr.shape[:2]

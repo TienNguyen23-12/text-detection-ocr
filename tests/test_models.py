@@ -729,6 +729,29 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         self.assertLessEqual(box.x_max, 640)
         self.assertLessEqual(box.y_max, 640)
 
+    def test_east_detector_changes_input_size_and_keeps_loaded_network(self) -> None:
+        fake_net = _FakeEastNet(
+            scores=np.zeros((1, 1, 8, 8), dtype=np.float32),
+            geometry=np.zeros((1, 5, 8, 8), dtype=np.float32),
+        )
+        detector = OpenCVEastTextDetector(
+            model_path="unused.pb",
+            input_width=1280,
+            input_height=1280,
+            confidence_threshold=0.6,
+            nms_threshold=0.3,
+            net=fake_net,
+        )
+        smaller = detector.with_input_size(320)
+        image = np.zeros((64, 64, 3), dtype=np.uint8)
+
+        smaller.detect(image)
+        self.assertEqual(fake_net.last_blob_shape, (1, 3, 320, 320))
+        detector.detect(image)
+        self.assertEqual(fake_net.last_blob_shape, (1, 3, 1280, 1280))
+        self.assertEqual(smaller._confidence_threshold, 0.6)
+        self.assertEqual(smaller._nms_threshold, 0.3)
+
     def test_east_detector_validates_dimensions_and_missing_model(self) -> None:
         with self.assertRaises(ValueError):
             OpenCVEastTextDetector(
@@ -1020,6 +1043,8 @@ class DeepCNNModelTests(unittest.TestCase):
     ) -> None:
         with self.assertRaises(FileNotFoundError):
             HybridCNNTextDetector(weights_path="missing_weights.pth")
+        with self.assertRaises(FileNotFoundError):
+            HybridCNNTextDetector()
 
         with patch("pathlib.Path.is_file", return_value=True):
             net = TextRegionCNN(input_size=(32, 64))
