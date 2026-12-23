@@ -194,6 +194,34 @@ class OCREvaluatorTests(unittest.TestCase):
         self.assertAlmostEqual(metrics.map_at_75, 0.0, places=5)
         self.assertAlmostEqual(metrics.map_50_95, 0.4, places=5)
 
+    def test_benchmark_main_splits_dataset_dir_with_project_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "images").mkdir()
+            (root / "gt").mkdir()
+            for index in range(10):
+                image = np.full((40, 80, 3), 200, dtype=np.uint8)
+                cv2.imwrite(str(root / "images" / f"img_{index}.png"), image)
+                (root / "gt" / f"gt_img_{index}.txt").write_text(
+                    "5,5,60,5,60,25,5,25,WORD\n", encoding="utf-8"
+                )
+            with (
+                patch(
+                    "src.evaluation.benchmark.build_default_benchmark_pipelines",
+                    return_value={},
+                ),
+                patch(
+                    "src.evaluation.benchmark.BenchmarkRunner.run_suite",
+                    return_value=[],
+                ) as run_suite,
+            ):
+                exit_code = benchmark_main(["--dataset-dir", str(root)])
+
+        evaluated = run_suite.call_args.kwargs["samples"]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(evaluated), 2)
+        self.assertEqual({sample.split for sample in evaluated}, {"test"})
+
     def test_benchmark_main_refuses_empty_test_split(self) -> None:
         with (
             patch("src.evaluation.benchmark.load_merged_config", return_value={}),

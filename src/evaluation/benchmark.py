@@ -406,20 +406,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.dataset_dir is not None:
         if not args.dataset_dir.exists():
             raise FileNotFoundError(f"Dataset directory not found: {args.dataset_dir}")
-        all_samples = loader.load_multiple([(args.dataset_dir.name, args.dataset_dir)])
-        dataset_cfg = config.get("dataset", {})
-        assigned = loader.split_samples(
-            all_samples,
-            train_ratio=float(dataset_cfg.get("train_ratio", 0.7)),
-            val_ratio=float(dataset_cfg.get("val_ratio", 0.15)),
-            test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
-            seed=int(dataset_cfg.get("seed", 42)),
-        )
-        test_samples = [item for item in assigned if item.split == "test"]
-    else:
-        train_samples, val_samples, test_samples = loader.load_splits_from_config(
-            config
-        )
+        dataset_entry = {"name": args.dataset_dir.name, "root": str(args.dataset_dir)}
+        config = {**config, "datasets": [dataset_entry]}
+
+    _, _, test_samples = loader.load_splits_from_config(config)
 
     if not test_samples:
         raise ValueError(
