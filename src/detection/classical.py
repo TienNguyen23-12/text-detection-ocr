@@ -32,6 +32,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
     _MIN_LETTER_SAMPLES: ClassVar[int] = 10
     _LINE_CORE_WIDTH: ClassVar[int] = 24
     _MIN_LINE_CORE_HEIGHT: ClassVar[int] = 5
+    _LONE_LINE_BLOCK_RATIO: ClassVar[float] = 8.0
 
     def __init__(
         self,
@@ -534,15 +535,20 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
                 continue
             block = np.s_[y : y + height, x : x + width]
             is_block = labels[block] == label
-            lines = self._find_stacked_lines(line_cores[block] * is_block)
+            lines = self._find_separable_lines(line_cores[block] * is_block)
             line_boxes = self._tighten_lines(lines, x, y, edge_mask)
-            if len(line_boxes) < 2:
+            if not self._can_replace_block(line_boxes, height):
                 continue
             boxes.extend(line_boxes)
             remaining_mask[block][is_block] = 0
         return boxes, remaining_mask
 
-    def _find_stacked_lines(self, core_mask: np.ndarray) -> list[BoundingBox]:
+    def _can_replace_block(self, lines: list[BoundingBox], block_height: int) -> bool:
+        if len(lines) == 1:
+            return block_height >= self._LONE_LINE_BLOCK_RATIO * lines[0].height
+        return len(lines) > 1
+
+    def _find_separable_lines(self, core_mask: np.ndarray) -> list[BoundingBox]:
         _, _, stats, _ = cv2.connectedComponentsWithStats(core_mask)
         cores = [
             BoundingBox(x_min=x, y_min=y, x_max=x + width, y_max=y + height)
@@ -550,11 +556,11 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             if height >= self._MIN_LINE_CORE_HEIGHT
         ]
         lines = self._join_side_by_side_cores(cores)
-        has_stacked_lines = any(
-            self._vertical_overlap_ratio(first, second) < 0.3
+        is_single_row = len(lines) > 1 and all(
+            self._vertical_overlap_ratio(first, second) >= 0.3
             for first, second in combinations(lines, 2)
         )
-        return lines if has_stacked_lines else []
+        return [] if is_single_row else lines
 
     def _join_side_by_side_cores(self, cores: list[BoundingBox]) -> list[BoundingBox]:
         lines: list[BoundingBox] = []

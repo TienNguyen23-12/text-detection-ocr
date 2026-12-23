@@ -102,6 +102,27 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
                 )
                 self.assertGreater(widest, 42.0)
 
+    def test_proposal_detector_keeps_only_the_line_attached_to_a_paper_edge(
+        self,
+    ) -> None:
+        canvas = np.full((640, 480, 3), 245, dtype=np.uint8)
+        cv2.line(canvas, (60, 30), (120, 600), (40, 40, 40), 3)
+        cv2.putText(
+            canvas,
+            "Cashier Nguyen",
+            (75, 150),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (20, 20, 20),
+            2,
+        )
+
+        boxes = build_text_proposal_detector().detect(canvas)
+
+        self.assertEqual(len(boxes), 1)
+        self.assertLess(boxes[0].height, 40)
+        self.assertTrue(boxes[0].y_min < 145 < boxes[0].y_max)
+
     def test_proposal_detector_separates_lines_joined_by_thin_strokes(self) -> None:
         canvas = np.full((400, 520, 3), 245, dtype=np.uint8)
         lines = (
