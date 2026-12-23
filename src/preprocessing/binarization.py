@@ -7,6 +7,38 @@ from src.core.image_utils import ensure_uint8, to_grayscale
 from src.core.interfaces import BasePreprocessor
 
 
+def iterate_isodata_threshold(
+    histogram: np.ndarray,
+    initial_threshold: float,
+    tolerance: float = 0.01,
+    max_iterations: int = 256,
+) -> float:
+    counts = np.asarray(histogram, dtype=np.float64).ravel()
+    if counts.sum() <= 0.0:
+        raise ValueError("histogram must contain at least one pixel")
+    levels = np.arange(counts.size, dtype=np.float64)
+    threshold = float(initial_threshold)
+    for _ in range(max_iterations):
+        is_low = levels <= threshold
+        low_weight = counts[is_low].sum()
+        high_weight = counts[~is_low].sum()
+        if low_weight <= 0.0 or high_weight <= 0.0:
+            return threshold
+        low_mean = (levels[is_low] * counts[is_low]).sum() / low_weight
+        high_mean = (levels[~is_low] * counts[~is_low]).sum() / high_weight
+        updated = float((low_mean + high_mean) / 2.0)
+        if abs(updated - threshold) < tolerance:
+            return updated
+        threshold = updated
+    return threshold
+
+
+def compute_isodata_threshold(image: np.ndarray) -> float:
+    gray = to_grayscale(image)
+    histogram = np.bincount(gray.ravel(), minlength=256)
+    return iterate_isodata_threshold(histogram, initial_threshold=float(gray.mean()))
+
+
 class OtsuThresholdPreprocessor(BasePreprocessor):
     def __init__(self, invert: bool = False, gaussian_kernel: int = 0) -> None:
         if gaussian_kernel < 0 or (gaussian_kernel > 0 and gaussian_kernel % 2 == 0):

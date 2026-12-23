@@ -19,28 +19,131 @@ class ClaheContrastPreprocessor(LuminancePreprocessor):
         self,
         clip_limit: float = 2.0,
         tile_grid_size: tuple[int, int] = (8, 8),
+        skip_local_dynamic_range: float | None = None,
     ) -> None:
         if clip_limit <= 0.0:
             raise ValueError(f"clip_limit must be > 0, got {clip_limit}")
+        if skip_local_dynamic_range is not None and skip_local_dynamic_range <= 0.0:
+            raise ValueError(
+                f"skip_local_dynamic_range must be > 0, got {skip_local_dynamic_range}"
+            )
         if tile_grid_size[0] <= 0 or tile_grid_size[1] <= 0:
             raise ValueError(
                 f"tile_grid_size dimensions must be > 0, got {tile_grid_size}"
             )
         self._clip_limit = clip_limit
         self._tile_grid_size = tile_grid_size
+        self._skip_local_dynamic_range = skip_local_dynamic_range
 
     @property
     def name(self) -> str:
         return "clahe"
 
     def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
+        if self._is_local_dynamic_range_wide_enough(channel):
+            return channel.copy()
         clahe = cv2.createCLAHE(
             clipLimit=self._clip_limit, tileGridSize=self._tile_grid_size
         )
         return clahe.apply(channel)
 
+    def _is_local_dynamic_range_wide_enough(self, channel: np.ndarray) -> bool:
+        if self._skip_local_dynamic_range is None:
+            return False
+        return (
+            self._median_tile_dynamic_range(channel) >= self._skip_local_dynamic_range
+        )
+
+    def _median_tile_dynamic_range(self, channel: np.ndarray) -> float:
+        tiles_x, tiles_y = self._tile_grid_size
+        tile_ranges = [
+            float(np.ptp(np.percentile(tile, (2.0, 98.0))))
+            for band in np.array_split(channel, tiles_y, axis=0)
+            for tile in np.array_split(band, tiles_x, axis=1)
+            if tile.size > 0
+        ]
+        return float(np.median(tile_ranges))
+
+
+class FlatFieldPreprocessor(LuminancePreprocessor):
+    def __init__(
+        self,
+        min_unevenness: float = 0.5,
+        max_background_step: float = 0.02,
+        kernel_size: int = 31,
+        reference_long_side: int = 1200,
+    ) -> None:
+        if min_unevenness < 0.0:
+            raise ValueError(f"min_unevenness must be >= 0, got {min_unevenness}")
+        if max_background_step <= 0.0:
+            raise ValueError(
+                f"max_background_step must be > 0, got {max_background_step}"
+            )
+        if kernel_size < 3 or kernel_size % 2 == 0:
+            raise ValueError(
+                f"kernel_size must be an odd integer >= 3, got {kernel_size}"
+            )
+        if reference_long_side <= 0:
+            raise ValueError(
+                f"reference_long_side must be > 0, got {reference_long_side}"
+            )
+        self._min_unevenness = min_unevenness
+        self._max_background_step = max_background_step
+        self._kernel_size = kernel_size
+        self._reference_long_side = reference_long_side
+
+    @property
+    def name(self) -> str:
+        return "flat_field"
+
+    def _process_luminance(self, channel: np.ndarray) -> np.ndarray:
+        background = self._estimate_background(self._downscale_to_reference(channel))
+        if not self._is_soft_shadow(background):
+            return channel.copy()
+        height, width = channel.shape
+        if background.shape != channel.shape:
+            background = cv2.resize(
+                background, (width, height), interpolation=cv2.INTER_LINEAR
+            )
+        flattened = to_float32(channel) / np.maximum(background, 1.0) * 255.0
+        return ensure_uint8(np.clip(flattened, 0.0, 255.0))
+
+    def _downscale_to_reference(self, channel: np.ndarray) -> np.ndarray:
+        scale = self._reference_long_side / max(channel.shape)
+        if scale >= 1.0:
+            return channel
+        return cv2.resize(
+            channel, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
+        )
+
+    def _estimate_background(self, channel: np.ndarray) -> np.ndarray:
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (self._kernel_size, self._kernel_size)
+        )
+        closed = cv2.morphologyEx(
+            channel, cv2.MORPH_CLOSE, kernel, borderType=cv2.BORDER_REPLICATE
+        )
+        smoothed = cv2.GaussianBlur(
+            closed,
+            (self._kernel_size, self._kernel_size),
+            0,
+            borderType=cv2.BORDER_REFLECT,
+        )
+        return to_float32(smoothed)
+
+    def _is_soft_shadow(self, background: np.ndarray) -> bool:
+        low, high = np.percentile(background, (5.0, 95.0))
+        brightest = max(float(high), 1.0)
+        if float(high - low) / brightest < self._min_unevenness:
+            return False
+        step_y, step_x = np.gradient(background)
+        largest_step = float(np.hypot(step_x, step_y).max()) / brightest
+        return largest_step <= self._max_background_step
+
 
 class HomomorphicIlluminationPreprocessor(LuminancePreprocessor):
+    _NORMALIZATION_PERCENTILES: tuple[float, float] = (1.0, 99.0)
+
     def __init__(
         self,
         gamma_low: float = 0.5,
@@ -68,8 +171,14 @@ class HomomorphicIlluminationPreprocessor(LuminancePreprocessor):
 
         height, width = float_channel.shape
         padded_height, padded_width = 2 * height, 2 * width
-        padded = np.zeros((padded_height, padded_width), dtype=np.float32)
-        padded[:height, :width] = np.log1p(float_channel)
+        padded = cv2.copyMakeBorder(
+            np.log1p(float_channel),
+            0,
+            height,
+            0,
+            width,
+            cv2.BORDER_REFLECT,
+        )
 
         spectrum = np.fft.fftshift(np.fft.fft2(padded))
         transfer = self._build_transfer_matrix(padded_height, padded_width)
@@ -78,11 +187,10 @@ class HomomorphicIlluminationPreprocessor(LuminancePreprocessor):
         ]
         restored = np.expm1(np.clip(spatial, -10.0, 10.0))
 
-        if float(np.ptp(restored)) < 1e-6:
+        low, high = np.percentile(restored, self._NORMALIZATION_PERCENTILES)
+        if float(high - low) < 1e-6:
             return ensure_uint8(float_channel)
-
-        normalized = cv2.normalize(restored, None, 0.0, 255.0, cv2.NORM_MINMAX)
-        return ensure_uint8(normalized)
+        return ensure_uint8((restored - low) / (high - low) * 255.0)
 
     def _build_transfer_matrix(self, height: int, width: int) -> np.ndarray:
         u = np.arange(height, dtype=np.float32) - (height / 2.0)

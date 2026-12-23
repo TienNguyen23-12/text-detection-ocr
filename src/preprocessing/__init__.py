@@ -4,9 +4,12 @@ from src.preprocessing.binarization import (
     AdaptiveThresholdPreprocessor,
     MorphologyCleanupPreprocessor,
     OtsuThresholdPreprocessor,
+    compute_isodata_threshold,
+    iterate_isodata_threshold,
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
+    FlatFieldPreprocessor,
     GammaContrastPreprocessor,
     HistogramEqualizationPreprocessor,
     HomomorphicIlluminationPreprocessor,
@@ -30,6 +33,7 @@ __all__ = [
     "ClaheContrastPreprocessor",
     "DeskewPreprocessor",
     "DocumentAugmentor",
+    "FlatFieldPreprocessor",
     "GammaContrastPreprocessor",
     "GaussianDenoisePreprocessor",
     "HistogramEqualizationPreprocessor",
@@ -41,4 +45,6 @@ __all__ = [
     "UnsharpMaskPreprocessor",
     "WienerDeblurPreprocessor",
     "compute_gaussian_kernel_size",
+    "compute_isodata_threshold",
+    "iterate_isodata_threshold",
 ]

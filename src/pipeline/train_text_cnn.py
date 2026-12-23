@@ -70,20 +70,18 @@ def _load_pyplot() -> Any:
     return plt
 
 
-def compute_box_iou(box_a: BoundingBox, box_b: BoundingBox) -> float:
-    inter_x_min = max(box_a.x_min, box_b.x_min)
-    inter_y_min = max(box_a.y_min, box_b.y_min)
-    inter_x_max = min(box_a.x_max, box_b.x_max)
-    inter_y_max = min(box_a.y_max, box_b.y_max)
-    inter_width = max(0, inter_x_max - inter_x_min)
-    inter_height = max(0, inter_y_max - inter_y_min)
-    intersection = inter_width * inter_height
-    if intersection == 0:
-        return 0.0
-    union = box_a.area + box_b.area - intersection
-    if union <= 0:
-        return 0.0
-    return float(intersection / union)
+def compute_overlap_shares(box: BoundingBox, text_boxes: np.ndarray) -> np.ndarray:
+    widths = np.minimum(box.x_max, text_boxes[:, 2]) - np.maximum(
+        box.x_min, text_boxes[:, 0]
+    )
+    heights = np.minimum(box.y_max, text_boxes[:, 3]) - np.maximum(
+        box.y_min, text_boxes[:, 1]
+    )
+    text_areas = (text_boxes[:, 2] - text_boxes[:, 0]) * (
+        text_boxes[:, 3] - text_boxes[:, 1]
+    )
+    smaller_areas = np.maximum(np.minimum(box.area, text_areas), 1)
+    return np.maximum(widths, 0) * np.maximum(heights, 0) / smaller_areas
 
 
 @dataclass(frozen=True)
@@ -147,7 +145,7 @@ class TrainingConfig:
     roi_padding_px: int = 2
     negatives_per_image: int = 6
     hard_negatives_per_image: int = 4
-    max_negative_iou: float = 0.1
+    max_negative_overlap: float = 0.1
     max_patches_per_source: int | None = None
     patch_shard_size: int = 2000
     num_workers: int = 0
@@ -183,8 +181,8 @@ class TrainingConfig:
             raise ValueError("negatives_per_image must be >= 0")
         if self.hard_negatives_per_image < 0:
             raise ValueError("hard_negatives_per_image must be >= 0")
-        if not 0.0 <= self.max_negative_iou <= 1.0:
-            raise ValueError("max_negative_iou must be in [0.0, 1.0]")
+        if not 0.0 <= self.max_negative_overlap <= 1.0:
+            raise ValueError("max_negative_overlap must be in [0.0, 1.0]")
         if self.max_patches_per_source is not None and self.max_patches_per_source <= 0:
             raise ValueError("max_patches_per_source must be > 0")
         if self.patch_shard_size <= 0:
@@ -225,7 +223,7 @@ class TrainingConfig:
             hard_negatives_per_image=int(
                 training_cfg.get("hard_negatives_per_image", 4)
             ),
-            max_negative_iou=float(training_cfg.get("max_negative_iou", 0.1)),
+            max_negative_overlap=float(training_cfg.get("max_negative_overlap", 0.1)),
             max_patches_per_source=max_patches,
             patch_shard_size=int(training_cfg.get("patch_shard_size", 2000)),
             num_workers=int(training_cfg.get("num_workers", 0)),
@@ -273,7 +271,7 @@ class TextPatchDatasetBuilder:
         patch_size: tuple[int, int] = (32, 64),
         roi_padding_px: int = 2,
         negatives_per_image: int = 5,
-        max_negative_iou: float = 0.1,
+        max_negative_overlap: float = 0.1,
         seed: int = 42,
         augment_positives: bool = False,
         hard_negatives_per_image: int = 0,
@@ -284,7 +282,7 @@ class TextPatchDatasetBuilder:
             patch_size=patch_size,
             roi_padding_px=roi_padding_px,
             negatives_per_image=negatives_per_image,
-            max_negative_iou=max_negative_iou,
+            max_negative_overlap=max_negative_overlap,
             seed=seed,
             augment_positives=augment_positives,
             hard_negatives_per_image=hard_negatives_per_image,
@@ -305,7 +303,7 @@ class TextPatchDatasetBuilder:
         patch_size: tuple[int, int] = (32, 64),
         roi_padding_px: int = 2,
         negatives_per_image: int = 5,
-        max_negative_iou: float = 0.1,
+        max_negative_overlap: float = 0.1,
         seed: int = 42,
         augment_positives: bool = False,
         hard_negatives_per_image: int = 0,
@@ -330,7 +328,7 @@ class TextPatchDatasetBuilder:
                 patch_size=patch_size,
                 roi_padding_px=roi_padding_px,
                 negatives_per_image=negatives_per_image,
-                max_negative_iou=max_negative_iou,
+                max_negative_overlap=max_negative_overlap,
                 seed=seed,
                 augment_positives=augment_positives,
                 hard_negatives_per_image=hard_negatives_per_image,
@@ -363,7 +361,7 @@ class TextPatchDatasetBuilder:
                 patch_size=patch_size,
                 roi_padding_px=roi_padding_px,
                 negatives_per_image=negatives_per_image,
-                max_negative_iou=max_negative_iou,
+                max_negative_overlap=max_negative_overlap,
                 seed=seed + idx,
                 augment_positives=augment_positives,
                 hard_negatives_per_image=hard_negatives_per_image,
@@ -478,7 +476,7 @@ class TextPatchDatasetBuilder:
         patch_size: tuple[int, int] = (32, 64),
         roi_padding_px: int = 2,
         negatives_per_image: int = 5,
-        max_negative_iou: float = 0.1,
+        max_negative_overlap: float = 0.1,
         seed: int = 42,
         augment_positives: bool = False,
         hard_negatives_per_image: int = 0,
@@ -547,7 +545,7 @@ class TextPatchDatasetBuilder:
                         roi_padding_px=roi_padding_px,
                         negatives_per_image=negatives_per_image,
                         hard_negatives_per_image=hard_negatives_per_image,
-                        max_negative_iou=max_negative_iou,
+                        max_negative_overlap=max_negative_overlap,
                         augment_positives=augment_positives,
                         remaining_for_source=remaining_for_source,
                         rng=rng,
@@ -609,7 +607,7 @@ class TextPatchDatasetBuilder:
         roi_padding_px: int,
         negatives_per_image: int,
         hard_negatives_per_image: int,
-        max_negative_iou: float,
+        max_negative_overlap: float,
         augment_positives: bool,
         remaining_for_source: int | None,
         rng: random.Random,
@@ -663,7 +661,7 @@ class TextPatchDatasetBuilder:
             image_shape=gray.shape[:2],
             gt_boxes=gt_boxes,
             count=target_random_neg,
-            max_iou=max_negative_iou,
+            max_overlap=max_negative_overlap,
             rng=rng,
         )
         if target_hard_neg > 0:
@@ -672,7 +670,7 @@ class TextPatchDatasetBuilder:
                     gray=gray,
                     gt_boxes=gt_boxes,
                     count=target_hard_neg,
-                    max_iou=max_negative_iou,
+                    max_overlap=max_negative_overlap,
                     rng=rng,
                 )
             )
@@ -712,7 +710,7 @@ class TextPatchDatasetBuilder:
         gray: np.ndarray,
         gt_boxes: list[BoundingBox],
         count: int,
-        max_iou: float,
+        max_overlap: float,
         rng: random.Random,
     ) -> list[BoundingBox]:
         if count <= 0:
@@ -721,7 +719,7 @@ class TextPatchDatasetBuilder:
             image_shape=gray.shape[:2],
             gt_boxes=gt_boxes,
             count=count * 10,
-            max_iou=max_iou,
+            max_overlap=max_overlap,
             rng=rng,
         )
         if not candidates:
@@ -755,7 +753,7 @@ class TextPatchDatasetBuilder:
         image_shape: tuple[int, int],
         gt_boxes: list[BoundingBox],
         count: int,
-        max_iou: float,
+        max_overlap: float,
         rng: random.Random,
     ) -> list[BoundingBox]:
         if count <= 0:
@@ -769,6 +767,10 @@ class TextPatchDatasetBuilder:
         min_h = min(12, max(8, height // 6))
         max_h = max(min_h + 1, min(80, height // 2))
 
+        text_boxes = np.array(
+            [(box.x_min, box.y_min, box.x_max, box.y_max) for box in gt_boxes],
+            dtype=np.int64,
+        ).reshape(-1, 4)
         selected: list[BoundingBox] = []
         attempts = 0
         max_attempts = count * 25
@@ -785,9 +787,7 @@ class TextPatchDatasetBuilder:
                 y_max=y_min + box_h,
                 confidence=1.0,
             )
-            if all(
-                compute_box_iou(candidate, gt_box) <= max_iou for gt_box in gt_boxes
-            ):
+            if np.all(compute_overlap_shares(candidate, text_boxes) <= max_overlap):
                 selected.append(candidate)
         return selected
 
@@ -903,7 +903,7 @@ class TextRegionCNNTrainer:
                 roi_padding_px=self._config.roi_padding_px,
                 negatives_per_image=self._config.negatives_per_image,
                 hard_negatives_per_image=self._config.hard_negatives_per_image,
-                max_negative_iou=self._config.max_negative_iou,
+                max_negative_overlap=self._config.max_negative_overlap,
                 max_patches_per_source=self._config.max_patches_per_source,
                 shard_size=self._config.patch_shard_size,
                 seed=self._config.seed,
@@ -935,7 +935,7 @@ class TextRegionCNNTrainer:
                 roi_padding_px=self._config.roi_padding_px,
                 negatives_per_image=self._config.negatives_per_image,
                 hard_negatives_per_image=self._config.hard_negatives_per_image,
-                max_negative_iou=self._config.max_negative_iou,
+                max_negative_overlap=self._config.max_negative_overlap,
                 max_patches_per_source=val_cap,
                 shard_size=self._config.patch_shard_size,
                 seed=self._config.seed + 1,
@@ -1146,7 +1146,7 @@ class TextRegionCNNTrainer:
                 roi_padding_px=self._config.roi_padding_px,
                 negatives_per_image=self._config.negatives_per_image,
                 hard_negatives_per_image=self._config.hard_negatives_per_image,
-                max_negative_iou=self._config.max_negative_iou,
+                max_negative_overlap=self._config.max_negative_overlap,
                 max_patches_per_source=self._config.max_patches_per_source,
                 shard_size=self._config.patch_shard_size,
                 seed=self._config.seed + 2,

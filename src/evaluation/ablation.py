@@ -8,7 +8,11 @@ from typing import ClassVar
 import cv2
 import numpy as np
 
-from src.core.image_utils import validate_image
+from src.core.image_utils import (
+    compose_transforms,
+    map_detections_to_source_frame,
+    validate_image,
+)
 from src.core.interfaces import (
     BaseEvaluator,
     BasePreprocessor,
@@ -18,16 +22,17 @@ from src.core.interfaces import (
 from src.core.models import EvaluationMetrics, RecognizedText
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing import (
-    AdaptiveMedianDenoisePreprocessor,
-    ClaheContrastPreprocessor,
-    DeskewPreprocessor,
     DocumentAugmentor,
     HomomorphicIlluminationPreprocessor,
-    UnsharpMaskPreprocessor,
     WienerDeblurPreprocessor,
+)
+from src.preprocessing.presets import (
+    DEFAULT_OCR_SKIP_STAGES,
+    build_default_dip_preprocessors,
 )
 
 DegradationFn = Callable[[np.ndarray], np.ndarray]
+GeometryFn = Callable[[tuple[int, int]], np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,7 @@ class AblationExperimentResult:
 
 
 class AblationRunner:
+    _ROTATION_DEGRADATION_DEG: ClassVar[float] = 8.0
     _CSV_HEADERS: ClassVar[tuple[str, ...]] = (
         "experiment_type",
         "variant_name",
@@ -52,6 +58,9 @@ class AblationRunner:
         "word_accuracy",
         "character_error_rate",
         "word_error_rate",
+        "end_to_end_cer",
+        "map_at_75",
+        "map_50_95",
         "fps",
         "avg_latency_ms",
     )
@@ -73,34 +82,34 @@ class AblationRunner:
         self._augmentor = DocumentAugmentor() if augmentor is None else augmentor
 
     def build_default_ablation_configs(self) -> dict[str, list[BasePreprocessor]]:
-        denoise = AdaptiveMedianDenoisePreprocessor(max_kernel_size=7)
-        contrast = ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8))
-        homomorphic = HomomorphicIlluminationPreprocessor(
-            gamma_low=0.5,
-            gamma_high=1.5,
-            cutoff=30.0,
-        )
-        unsharp = UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.0)
-        deskew = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
+        stages = self._build_demo_stages()
+        deskew = stages["deskew"]
+        flat_field = stages["flat_field"]
+        restore = stages["adaptive_restore"]
+        contrast = stages["clahe"]
+        homomorphic = self._build_homomorphic()
         return {
             "no_preprocessing": [],
-            "denoise_only": [denoise],
+            "deskew_only": [deskew],
+            "flat_field_only": [flat_field],
+            "adaptive_restore_only": [restore],
             "contrast_clahe_only": [contrast],
             "homomorphic_only": [homomorphic],
-            "unsharp_only": [unsharp],
-            "deskew_only": [deskew],
-            "full_dip": [denoise, contrast, unsharp, deskew],
-            "full_dip_without_denoise": [contrast, unsharp, deskew],
-            "full_dip_without_contrast": [denoise, unsharp, deskew],
-            "full_dip_without_unsharp": [denoise, contrast, deskew],
-            "full_dip_without_deskew": [denoise, contrast, unsharp],
+            "full_dip": [deskew, flat_field, restore, contrast],
+            "full_dip_without_deskew": [flat_field, restore, contrast],
+            "full_dip_without_flat_field": [deskew, restore, contrast],
+            "full_dip_without_adaptive_restore": [deskew, flat_field, contrast],
+            "full_dip_without_contrast": [deskew, flat_field, restore],
+            "full_dip_with_homomorphic": [deskew, homomorphic, restore, contrast],
         }
 
     def build_default_robustness_configs(self) -> dict[str, list[BasePreprocessor]]:
-        denoise = AdaptiveMedianDenoisePreprocessor(max_kernel_size=7)
-        contrast = ClaheContrastPreprocessor(clip_limit=2.0, tile_grid_size=(8, 8))
-        unsharp = UnsharpMaskPreprocessor(sigma=1.0, weight_k=1.0)
-        deskew = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
+        stages = self._build_demo_stages()
+        deskew = stages["deskew"]
+        flat_field = stages["flat_field"]
+        restore = stages["adaptive_restore"]
+        contrast = stages["clahe"]
+        homomorphic = self._build_homomorphic()
         wiener = WienerDeblurPreprocessor(
             kernel_size=7,
             angle_deg=0.0,
@@ -108,9 +117,20 @@ class AblationRunner:
         )
         return {
             "no_preprocessing": [],
-            "full_dip": [denoise, contrast, unsharp, deskew],
-            "wiener_dip": [wiener, contrast, unsharp, deskew],
+            "full_dip": [deskew, flat_field, restore, contrast],
+            "full_dip_with_homomorphic": [deskew, homomorphic, restore, contrast],
+            "wiener_dip": [deskew, wiener, contrast],
         }
+
+    def _build_demo_stages(self) -> dict[str, BasePreprocessor]:
+        return {step.name: step for step in build_default_dip_preprocessors()}
+
+    def _build_homomorphic(self) -> HomomorphicIlluminationPreprocessor:
+        return HomomorphicIlluminationPreprocessor(
+            gamma_low=0.5,
+            gamma_high=1.5,
+            cutoff=30.0,
+        )
 
     def build_default_degradations(
         self,
@@ -139,7 +159,19 @@ class AblationRunner:
                 alpha=0.55,
                 beta=-25.0,
             ),
-            "rotated": lambda image: self._augmentor.rotate(image, angle_deg=8.0),
+            "uneven_illumination": lambda image: (
+                self._augmentor.add_uneven_illumination(image, strength=0.6)
+            ),
+            "rotated": lambda image: self._augmentor.rotate(
+                image, angle_deg=self._ROTATION_DEGRADATION_DEG
+            ),
+        }
+
+    def build_default_degradation_geometries(self) -> dict[str, GeometryFn]:
+        return {
+            "rotated": lambda image_shape: self._augmentor.rotation_transform(
+                image_shape, self._ROTATION_DEGRADATION_DEG
+            ),
         }
 
     def run_ablation(
@@ -173,6 +205,7 @@ class AblationRunner:
         configs: dict[str, list[BasePreprocessor]] | None = None,
         degradations: dict[str, DegradationFn] | None = None,
         seed: int = 42,
+        geometries: dict[str, GeometryFn] | None = None,
     ) -> list[AblationExperimentResult]:
         self._validate_inputs(images, ground_truths)
         active_configs = (
@@ -183,10 +216,20 @@ class AblationRunner:
             if degradations is None
             else degradations
         )
+        active_geometries = (
+            self.build_default_degradation_geometries()
+            if geometries is None and degradations is None
+            else dict(geometries or {})
+        )
 
         results: list[AblationExperimentResult] = []
         for condition_name, transform in active_degradations.items():
             degraded_images = [transform(image) for image in images]
+            geometry = active_geometries.get(condition_name)
+            degradation_transforms = [
+                None if geometry is None else geometry(image.shape[:2])
+                for image in images
+            ]
             for variant_name, preprocessors in active_configs.items():
                 results.append(
                     self._evaluate_variant(
@@ -196,6 +239,7 @@ class AblationRunner:
                         preprocessors=preprocessors,
                         images=degraded_images,
                         ground_truths=ground_truths,
+                        degradation_transforms=degradation_transforms,
                     )
                 )
         return results
@@ -225,6 +269,9 @@ class AblationRunner:
                         f"{metrics.word_accuracy:.4f}",
                         f"{metrics.character_error_rate:.4f}",
                         f"{metrics.word_error_rate:.4f}",
+                        f"{metrics.end_to_end_cer:.4f}",
+                        f"{metrics.map_at_75:.4f}",
+                        f"{metrics.map_50_95:.4f}",
                         f"{metrics.fps:.2f}",
                         f"{item.avg_latency_ms:.2f}",
                     ]
@@ -254,6 +301,7 @@ class AblationRunner:
         preprocessors: list[BasePreprocessor],
         images: list[np.ndarray],
         ground_truths: list[list[RecognizedText]],
+        degradation_transforms: list[np.ndarray | None] | None = None,
     ) -> AblationExperimentResult:
         pipeline = TextDetectionOCRPipeline(
             preprocessors=preprocessors,
@@ -261,12 +309,27 @@ class AblationRunner:
             recognizer=self._recognizer,
             roi_preprocessors=self._roi_preprocessors,
             roi_padding_px=self._roi_padding_px,
+            ocr_skip_stages=DEFAULT_OCR_SKIP_STAGES,
         )
         predictions: list[list[RecognizedText]] = []
         latencies_ms: list[float] = []
-        for image in images:
+        for index, image in enumerate(images):
             result = pipeline.run(image)
-            predictions.append(result.detections)
+            degradation_transform = (
+                None
+                if degradation_transforms is None
+                else degradation_transforms[index]
+            )
+            source_transform = compose_transforms(
+                degradation_transform, result.source_to_preprocessed
+            )
+            predictions.append(
+                map_detections_to_source_frame(
+                    result.detections,
+                    source_transform,
+                    (image.shape[1], image.shape[0]),
+                )
+            )
             latencies_ms.append(result.elapsed_ms)
 
         metrics = self._evaluator.evaluate(predictions, ground_truths, latencies_ms)
@@ -282,7 +345,7 @@ class AblationRunner:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run DIP ablation and 6-condition robustness experiments"
+        description="Run DIP ablation and degradation robustness experiments"
     )
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument(
@@ -298,7 +361,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     from src.app.worker import resolve_tesseract_cmd
-    from src.detection import ClassicalMorphologyTextDetector, HybridCNNTextDetector
+    from src.detection import HybridCNNTextDetector, build_text_proposal_detector
     from src.evaluation.dataset import ICDAR2015DatasetLoader
     from src.evaluation.metrics import OCREvaluator
     from src.recognition import TesseractTextRecognizer, resolve_ocr_language
@@ -328,18 +391,7 @@ def main(argv: list[str] | None = None) -> int:
         images.append(image)
         ground_truths.append(gt_items)
 
-    proposal_detector = ClassicalMorphologyTextDetector(
-        edge_method="blackhat_sobel",
-        morph_kernel_size=(15, 1),
-        open_kernel_size=(2, 2),
-        min_width=5,
-        min_height=8,
-        min_area=45,
-        max_area_ratio=0.35,
-        min_aspect_ratio=0.18,
-        max_aspect_ratio=40.0,
-        suppress_border_lines=True,
-    )
+    proposal_detector = build_text_proposal_detector()
     detector: BaseTextDetector = (
         HybridCNNTextDetector(
             proposal_detector=proposal_detector,

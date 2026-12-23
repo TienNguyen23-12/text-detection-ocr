@@ -2,8 +2,8 @@
 
 - **Đề tài**: Nhận dạng chữ trong ảnh tài liệu (*Text Detection & OCR*)
 - **Thành viên**:
-  - **Nguyễn Thành Tiến** (`24110352`) — `165đ` thô (`1.1, 1.3, 2.2, 2.3, 2.4, 3.1, 3.3`) → đạt trần `40/40/40`, tổng `100đ`
-  - **Nguyễn Đặng Cao Tường** (`24110375`) — `165đ` thô (`1.2, 1.4, 1.5, 2.1, 2.5, 3.2, 3.4, 3.5`) → đạt trần `40/40/40`, tổng `100đ`
+  - **Nguyễn Thành Tiến** (`24110352`) — `170đ` thô (`1.1, 1.3, 2.1, 2.3, 2.4, 3.2, 3.4, 3.5`) → đạt trần `40/40/40`, tổng `100đ`
+  - **Nguyễn Đặng Cao Tường** (`24110375`) — `160đ` thô (`1.2, 1.4, 1.5, 2.2, 2.5, 3.1, 3.3`) → đạt trần `40/40/40`, tổng `100đ`
 - **Giáo trình bám sát**: `../digital-image-processing-agent-handbook.md` (14 mục chuẩn Gonzalez & Woods, phù hợp SV năm 3 mới học Xử lý ảnh số)
 - **Dataset (Mở rộng quy mô 100k+ ảnh từ 10 nguồn thực tế + ảnh tự chụp)**:
   1. **ICDAR 2015** (`icdar`) — chữ trong cảnh tự nhiên / biển hiệu ngoài trời
@@ -31,16 +31,16 @@
 | **1.3** | Mô hình Detection & OCR (Classical Morphology + Deep CNN Mục 12.2 + Tesseract + OpenCV EAST `.pb` đối chiếu) | **Tiến** (`24110352`) | Phase 4A, Phase 4B |
 | **1.4** | Cải tiến lai DIP kết hợp mô hình (tối ưu tiền xử lý ảnh & ROI trước OCR, ablation từng bước DIP) | **Tường** (`24110375`) | Phase 3A, Phase 5A |
 | **1.5** | Ứng dụng Demo Desktop `PyQt6` (Ảnh / Video / Camera + ảnh trung gian + kết quả OCR) | **Tường** (`24110375`) | Phase 5B |
-| **2.1** | Hệ thống đa tập dữ liệu quy mô **100k+ ảnh** (**ICDAR 2015, SROIE 2019, FUNSD, TextOCR, COCO-Text v2, CTW1500, Total-Text, IIIT5K, SynthText Cropped, Feedback** + ảnh tự chụp), thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tường** (`24110375`) | Phase 3B, Phase 4B |
-| **2.2** | Bộ chỉ số đánh giá định lượng (`IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`) | **Tiến** (`24110352`) | Phase 5A |
+| **2.1** | Hệ thống đa tập dữ liệu quy mô **100k+ ảnh** (**ICDAR 2015, SROIE 2019, FUNSD, TextOCR, COCO-Text v2, CTW1500, Total-Text, IIIT5K, SynthText Cropped, Feedback** + ảnh tự chụp), thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tiến** (`24110352`) | Phase 3B, Phase 4B |
+| **2.2** | Bộ chỉ số đánh giá định lượng (`IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`) | **Tường** (`24110375`) | Phase 5A |
 | **2.3** | Phân tích trực quan ca đúng / ca sai & hạn chế của dữ liệu / thuật toán | **Tiến** (`24110352`) | Phase 5A |
 | **2.4** | So sánh định lượng các cấu hình (Baseline cổ điển vs DIP cổ điển vs DIP + Deep CNN vs OpenCV EAST `.pb`) | **Tiến** (`24110352`) | Phase 4A, Phase 5A |
 | **2.5** | Thí nghiệm độ bền vững (nhiễu muối tiêu, nhiễu Gauss, mờ chuyển động, thiếu sáng, nghiêng) & Ablation DIP | **Tường** (`24110375`) | Phase 3B, Phase 5A |
-| **3.1** | Cấu trúc báo cáo khoa học 8 chương (`>= 40` trang) & trình bày phần thuật toán / thực nghiệm | **Tiến** (`24110352`) | Phase 6 |
-| **3.2** | Khảo sát tổng quan, so sánh & đánh giá các giải pháp hiện có | **Tường** (`24110375`) | Phase 6 |
-| **3.3** | Hệ thống sơ đồ pipeline, bảng biểu, biểu đồ train & ảnh trung gian đánh số chuẩn từ `outputs/` | **Tiến** (`24110352`) | Phase 6 |
-| **3.4** | Chuẩn hóa trích dẫn tài liệu tham khảo theo chuẩn **IEEE** | **Tường** (`24110375`) | Phase 6 |
-| **3.5** | Định dạng, canh lề, mục lục tự động & kiểm duyệt chất lượng văn bản Word | **Tường** (`24110375`) | Phase 6 |
+| **3.1** | Cấu trúc báo cáo khoa học 8 chương (`>= 40` trang) & trình bày phần thuật toán / thực nghiệm | **Tường** (`24110375`) | Phase 6 |
+| **3.2** | Khảo sát tổng quan, so sánh & đánh giá các giải pháp hiện có | **Tiến** (`24110352`) | Phase 6 |
+| **3.3** | Hệ thống sơ đồ pipeline, bảng biểu, biểu đồ train & ảnh trung gian đánh số chuẩn từ `outputs/` | **Tường** (`24110375`) | Phase 6 |
+| **3.4** | Chuẩn hóa trích dẫn tài liệu tham khảo theo chuẩn **IEEE** | **Tiến** (`24110352`) | Phase 6 |
+| **3.5** | Định dạng, canh lề, mục lục tự động & kiểm duyệt chất lượng văn bản Word | **Tiến** (`24110352`) | Phase 6 |
 
 ---
 
@@ -55,7 +55,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
            ┌───────────────┴───────────────┐
            ▼                               ▼
  Phase 3A: Tiền xử lý DIP         Phase 3B: Dataset ICDAR2015
- (1.2, 1.4 - Tường)               (2.1, 2.5 - Tường)
+ (1.2, 1.4 - Tường)               (2.1 - Tiến | 2.5 - Tường)
            └───────────────┬───────────────┘
                            ▼
      Phase 4A: Detection & OCR theo giáo trình .md + EAST .pb
@@ -68,11 +68,11 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
            ┌───────────────┴───────────────┐
            ▼                               ▼
  Phase 5A: Eval, Benchmark & Ablation   Phase 5B: Demo PyQt6
- (Tiến: 2.2, 2.3, 2.4 | Tường: 1.4, 2.5)   (1.5 - Tường)
+ (Tiến: 2.3, 2.4 | Tường: 1.4, 2.2, 2.5)   (1.5 - Tường)
            └───────────────┬───────────────┘
                            ▼
      Phase 6: Báo cáo >= 40 trang & Video vấn đáp
-     (Tiến: 3.1, 3.3 | Tường: 3.2, 3.4, 3.5)
+     (Tiến: 3.2, 3.4, 3.5 | Tường: 3.1, 3.3)
 ```
 
 ---
@@ -82,7 +82,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 ### Phase 1 — Chốt Đề Tài, Phân Công & Công Nghệ `[ĐÃ XONG]`
 - **Phụ trách chính**: **Tiến** (`1.1` phân tích bài toán & kiến trúc) & **Tường** (chốt phân công, công nghệ Demo & dataset).
 - **Đầu ra**:
-  - Chốt bảng phân chia Phiếu điểm (`165đ` Tiến / `165đ` Tường → đều đạt trần `40/40/40`, tổng `100đ`).
+  - Chốt bảng phân chia Phiếu điểm (`170đ` Tiến / `160đ` Tường, điều chỉnh ngày 2026-12-23 từ `165đ` / `165đ` → đều đạt trần `40/40/40`, tổng `100đ`).
   - Chốt kiến thức bám sát `digital-image-processing-agent-handbook.md` (HSI, lọc không gian/tần số, Hình thái học, Canny/Otsu, Deep CNN Mục 12.2) kết hợp Tesseract OCR và OpenCV Pretrained EAST (`.pb`) đối chiếu.
   - Chốt Demo `PyQt6` và huấn luyện mạng Deep CNN trên Kaggle GPU.
 
@@ -121,8 +121,8 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 ---
 
 ### Phase 3B — Đa Dataset Quy Mô 100k+ Ảnh, Augmentation & Kaggle Config `[ĐÃ XONG]`
-- **Phụ trách chính**: **Tường** (`2.1`, chuẩn bị `2.5`)
-- **Files do Tường phụ trách**:
+- **Phụ trách chính**: **Tiến** (`2.1`) & **Tường** (chuẩn bị `2.5`)
+- **Files do Tiến phụ trách**:
   - `src/evaluation/dataset.py` (`ICDAR2015DatasetLoader`: hỗ trợ tự động **ICDAR 2015**, **SROIE 2019**, **FUNSD JSON**, **TextOCR JSON**, **COCO-Text v2**, **CTW1500**, **Total-Text YOLO**, **CORD JSON**, **IIIT5K / SynthText word-crop** qua `load_from_root` & `load_multiple`, duyệt thư mục `os.scandir` dừng sớm, giới hạn `max_samples`, split `train/val/test`, xuất `dataset_summary.json` theo từng nguồn & `dataset_splits.csv`)
   - `src/preprocessing/augmentation.py` (`DocumentAugmentor`: `resize_with_pad`, `normalize_zero_one`, `adjust_brightness_contrast`, `rotate`, `add_salt_pepper_noise`, `add_gaussian_noise`, `add_motion_blur` — đúng Mục 5.2 & 5.4)
   - `configs/kaggle.yaml`
@@ -149,7 +149,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
   - **Tiến** (`1.3`, yêu cầu biểu đồ train của PDF mục 2):
     - `src/pipeline/config_loader.py`: Load và merge `configs/default.yaml` + `configs/kaggle.yaml`
     - `src/pipeline/train_text_cnn.py`: Trích patch `Text` / `Non-Text` dạng `uint8` RAM-pool + **Sobel Hard-Negative Mining (Mục 3.4)** + giới hạn `max_patches_per_source` từ 10 nguồn dữ liệu 100k+ ảnh (**ICDAR 2015, SROIE 2019, FUNSD, TextOCR, COCO-Text v2, CTW1500, Total-Text, IIIT5K, SynthText Cropped, Feedback `train_only`**), train `TextRegionCNN` (Mục 12.2) trên Kaggle GPU `T4 x2` (`nn.DataParallel`, `batch_size=128`) bằng `CrossEntropyLoss` + `Adam`, lưu `best_text_cnn.pth`, `history.csv`, vẽ biểu đồ `Train/Val Loss` & `Accuracy`
-  - **Tường** (`1.2`, `2.1`, chuẩn bị hình cho `3.3`):
+  - **Tường** (`1.2`, `3.3`, kèm hình phân bố dataset cho `2.1` của Tiến):
     - `src/evaluation/visualize_steps.py`: Xuất lưới ảnh trước/sau từng bước tiền xử lý DIP (HSI-I, Median/Gaussian, HE vs CLAHE, Homomorphic, Unsharp, Otsu, Morphology, Deskew) và biểu đồ thống kê phân bố dataset vào `outputs/`
     - Thu thập & chuẩn hóa ~20–30 ảnh tài liệu / hóa đơn / biển hiệu tự chụp để kiểm thử thực tế
 - **Điều kiện xong Phase 4B**: Train xong `TextRegionCNN` trên Kaggle, tải `best_text_cnn.pth` + `history.csv` + ảnh biểu đồ và ảnh minh họa tiền xử lý về `outputs/`.
@@ -158,7 +158,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 
 ### Phase 5A — Bộ Đánh Giá, So Sánh 4 Cấu Hình & Ablation
 - **Phụ trách song song theo file (tách file rõ để không xung đột git)**:
-  - **Tiến** (`2.2`, `2.3`, `2.4`):
+  - **Tiến** (`2.3`, `2.4`, viết code độ đo cho `2.2`):
     - `src/evaluation/metrics.py` (`OCREvaluator` kế thừa `BaseEvaluator`: `IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`)
     - `src/evaluation/benchmark.py`: Chạy batch trên tập test, xuất bảng CSV so sánh **4 cấu hình** + lưu ảnh trực quan ca đúng / ca sai vào `outputs/`:
       1. **Baseline cổ điển thuần**: `ClassicalMorphologyTextDetector` → `Tesseract` (không tiền xử lý nâng cao)
@@ -166,7 +166,8 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
       3. **Lai DIP + Deep CNN (Mục 12.2)**: `DIP` → `HybridCNNTextDetector` (`TextRegionCNN`) → Tiền xử lý ROI → `Tesseract`
       4. **Đối chiếu Pretrained Deep Detector**: `DIP` → `OpenCVEastTextDetector (.pb)` → Tiền xử lý ROI → `Tesseract`
     - `tests/test_evaluation.py` (test `OCREvaluator` & `benchmark`)
-  - **Tường** (`1.4`, `2.5`):
+  - **Tường** (`1.4`, `2.2`, `2.5`):
+    - Nắm và vấn đáp mục `2.2`: các độ đo trong `src/evaluation/metrics.py` và kết quả thực nghiệm từ `src/evaluation/benchmark.py` (code do Tiến viết)
     - `src/evaluation/ablation.py`: Chạy thí nghiệm **Ablation** (bật/tắt từng bước tiền xử lý DIP để đo đóng góp của từng bước) và **Độ bền vững (Robustness)** trên ảnh bị thêm nhiễu muối tiêu, nhiễu Gauss, mờ chuyển động, thiếu sáng và xoay nghiêng
     - Bổ sung unit test cho `ablation.py` trong `tests/test_evaluation.py`
 
@@ -183,10 +184,10 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 
 ### Phase 6 — Báo Cáo Khoa Học (`>= 40` Trang) & Video Vấn Đáp
 - **Phụ trách từng phần**:
-  - **Tiến** (`3.1`, `3.3`): Hoàn thiện cấu trúc 8 chương báo cáo Word + viết chi tiết thuật toán/thực nghiệm của Tiến + chèn, đánh số toàn bộ sơ đồ pipeline, biểu đồ loss/acc, bảng so sánh và ảnh trung gian từ `outputs/`.
-  - **Tường** (`3.2`, `3.4`, `3.5`): Viết phần khảo sát/đánh giá các giải pháp + phần tiền xử lý/dataset/ablation/demo của Tường + chuẩn hóa trích dẫn **IEEE** + định dạng, canh lề, mục lục Word.
+  - **Tiến** (`3.2`, `3.4`, `3.5`): Viết phần khảo sát/đánh giá các giải pháp + phần mô hình/dataset/so sánh cấu hình của Tiến + chuẩn hóa trích dẫn **IEEE** + định dạng, canh lề, mục lục Word.
+  - **Tường** (`3.1`, `3.3`): Hoàn thiện cấu trúc 8 chương báo cáo Word + viết phần tiền xử lý/độ đo/ablation/demo của Tường + chèn, đánh số toàn bộ sơ đồ pipeline, biểu đồ loss/acc, bảng so sánh và ảnh trung gian từ `outputs/`.
 - **Hoàn tất nộp bài (Tiến & Tường)**:
-  - Mỗi thành viên quay video vấn đáp riêng cho đúng các mục được phân công (`Tiến`: `1.1, 1.3, 2.2, 2.3, 2.4, 3.1, 3.3`; `Tường`: `1.2, 1.4, 1.5, 2.1, 2.5, 3.2, 3.4, 3.5`).
+  - Mỗi thành viên quay video vấn đáp riêng cho đúng các mục được phân công (`Tiến`: `1.1, 1.3, 2.1, 2.3, 2.4, 3.2, 3.4, 3.5`; `Tường`: `1.2, 1.4, 1.5, 2.2, 2.5, 3.1, 3.3`).
   - Điền link video, tên đề tài, thông tin nhóm vào `PHIẾU ĐIỂM ĐỒ ÁN CUỐI KỲ`.
 
 ---
@@ -198,12 +199,12 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 | **Phase 1** *(Xong)* | Phân tích bài toán & kiến trúc (`1.1`) | Chốt dataset, tiền xử lý, Demo `PyQt6` |
 | **Phase 2** *(Xong)* | `src/core/{models,interfaces}.py`, `src/pipeline/ocr_pipeline.py`, `tests/test_core.py` | `src/core/image_utils.py`, `configs/default.yaml`, `requirements.txt` |
 | **Phase 3A** *(Xong)* | Review & tích hợp vào pipeline | Toàn bộ `src/preprocessing/` chuẩn giáo trình `.md` (`1.2`, `1.4`) |
-| **Phase 3B** *(Xong)* | Review format dữ liệu đầu vào model | `src/evaluation/dataset.py`, `augmentation.py`, `configs/kaggle.yaml` (`2.1`) |
+| **Phase 3B** *(Xong)* | `src/evaluation/dataset.py`, `augmentation.py`, `configs/kaggle.yaml` (`2.1`) | Chuẩn bị các dạng suy giảm ảnh cho `2.5` |
 | **Phase 4A** *(Tiếp theo)* | Code `classical.py`, `text_region_cnn.py`, `east_pretrained.py`, `tesseract_ocr.py`, `character_cnn.py` (`feat/models`) | Thu thập ảnh tài liệu/hóa đơn/biển hiệu thực tế tự chụp |
-| **Phase 4B** | Code `config_loader.py` + `train_text_cnn.py`, chạy train Kaggle GPU (`feat/kaggle-train`) | Code `visualize_steps.py` xuất ảnh `1.2` & `2.1` (`feat/visuals`) |
-| **Phase 5A** | Code `metrics.py` + `benchmark.py` so sánh 4 cấu hình & ca đúng/sai (`feat/evaluation`) | Code `ablation.py` đánh giá độ bền vững & ablation DIP (`feat/ablation`) |
+| **Phase 4B** | Code `config_loader.py` + `train_text_cnn.py`, chạy train Kaggle GPU (`feat/kaggle-train`) | Code `visualize_steps.py` xuất ảnh `1.2` & `3.3`, hình phân bố dataset cho `2.1` (`feat/visuals`) |
+| **Phase 5A** | Code `metrics.py` + `benchmark.py` so sánh 4 cấu hình & ca đúng/sai (`2.3`, `2.4`) (`feat/evaluation`) | Code `ablation.py` đánh giá độ bền vững & ablation DIP (`2.5`) (`feat/ablation`); vấn đáp độ đo (`2.2`) |
 | **Phase 5B** | Hỗ trợ nối 4 cấu hình model vào UI | Code Demo `PyQt6` (`worker.py`, `qt_app.py`) (`feat/pyqt-demo`) |
-| **Phase 6** | Ghép báo cáo 8 chương + hình bảng (`3.1`, `3.3`) | Khảo sát, trích dẫn IEEE, định dạng Word (`3.2`, `3.4`, `3.5`) |
+| **Phase 6** | Khảo sát, trích dẫn IEEE, định dạng Word (`3.2`, `3.4`, `3.5`) | Ghép báo cáo 8 chương + hình bảng (`3.1`, `3.3`) |
 
 ## Lệnh Chạy Kiểm Thử Chung
 

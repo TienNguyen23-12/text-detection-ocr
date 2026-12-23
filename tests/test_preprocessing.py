@@ -8,9 +8,12 @@ from src.preprocessing.binarization import (
     AdaptiveThresholdPreprocessor,
     MorphologyCleanupPreprocessor,
     OtsuThresholdPreprocessor,
+    compute_isodata_threshold,
+    iterate_isodata_threshold,
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
+    FlatFieldPreprocessor,
     GammaContrastPreprocessor,
     HistogramEqualizationPreprocessor,
     HomomorphicIlluminationPreprocessor,
@@ -21,7 +24,11 @@ from src.preprocessing.denoise import (
     GaussianDenoisePreprocessor,
     MedianDenoisePreprocessor,
 )
-from src.preprocessing.geometry import DeskewPreprocessor
+from src.preprocessing.geometry import DeskewPreprocessor, ResizeLongSidePreprocessor
+from src.preprocessing.presets import (
+    DEFAULT_OCR_SKIP_STAGES,
+    build_default_dip_preprocessors,
+)
 from src.preprocessing.restoration import (
     AdaptiveBlurSharpnessPreprocessor,
     WienerDeblurPreprocessor,
@@ -84,6 +91,50 @@ class DenoiseTests(unittest.TestCase):
 
 
 class ContrastTests(unittest.TestCase):
+    def test_clahe_skips_images_whose_local_text_contrast_is_already_wide(
+        self,
+    ) -> None:
+        crisp_text = np.full((64, 64), 230, dtype=np.uint8)
+        crisp_text[:, ::4] = 40
+        faint_text = np.full((64, 64), 105, dtype=np.uint8)
+        faint_text[:, ::4] = 90
+        clahe = ClaheContrastPreprocessor(
+            clip_limit=2.0, tile_grid_size=(4, 4), skip_local_dynamic_range=85.0
+        )
+
+        np.testing.assert_array_equal(clahe.process(crisp_text), crisp_text)
+        self.assertFalse(np.array_equal(clahe.process(faint_text), faint_text))
+
+        with self.assertRaises(ValueError):
+            ClaheContrastPreprocessor(skip_local_dynamic_range=0.0)
+
+    def test_clahe_runs_on_faint_text_beside_dark_background(self) -> None:
+        receipt_on_desk = np.full((64, 64), 20, dtype=np.uint8)
+        receipt_on_desk[:, 32:] = 235
+        receipt_on_desk[:, 32::4] = 215
+        clahe = ClaheContrastPreprocessor(
+            clip_limit=2.0, tile_grid_size=(4, 4), skip_local_dynamic_range=85.0
+        )
+
+        global_low, global_high = np.percentile(receipt_on_desk, (2.0, 98.0))
+        self.assertGreaterEqual(float(global_high - global_low), 85.0)
+        self.assertFalse(
+            np.array_equal(clahe.process(receipt_on_desk), receipt_on_desk)
+        )
+
+    def test_skipped_step_returns_color_image_without_round_trip_drift(
+        self,
+    ) -> None:
+        color = np.random.default_rng(7).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+        clahe = ClaheContrastPreprocessor(
+            clip_limit=2.0, tile_grid_size=(4, 4), skip_local_dynamic_range=1.0
+        )
+
+        output = clahe.process(color)
+
+        np.testing.assert_array_equal(output, color)
+        self.assertIsNot(output, color)
+
     def test_histogram_equalization_and_clahe_expand_low_contrast_dynamic_range(
         self,
     ) -> None:
@@ -128,6 +179,26 @@ class ContrastTests(unittest.TestCase):
         flat = np.full((16, 16), 128, dtype=np.uint8)
         flat_out = homomorphic.process(flat)
         np.testing.assert_array_equal(flat_out, flat)
+
+    def test_homomorphic_keeps_borders_free_of_ringing(self) -> None:
+        page = np.full((96, 160), 210, dtype=np.uint8)
+        page[40:56, 50:110] = 50
+
+        output = HomomorphicIlluminationPreprocessor(
+            gamma_low=0.5, gamma_high=1.5, cutoff=30.0
+        ).process(page)
+
+        corners = np.concatenate(
+            [
+                output[:8, :8].ravel(),
+                output[:8, -8:].ravel(),
+                output[-8:, :8].ravel(),
+                output[-8:, -8:].ravel(),
+            ]
+        ).astype(np.float32)
+        ink = float(output[44:52, 60:100].mean())
+        self.assertLess(float(corners.std()), 12.0)
+        self.assertGreater(float(corners.mean()) - ink, 80.0)
 
     def test_unsharp_mask_and_highboost_increase_edge_contrast(self) -> None:
         edge = np.full((32, 32), 80, dtype=np.uint8)
@@ -201,7 +272,7 @@ class RestorationTests(unittest.TestCase):
         clean = np.full((64, 160), 230, dtype=np.uint8)
         cv2.putText(clean, "TOEIC 675", (15, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 25, 2)
         blurred = cv2.GaussianBlur(clean, (7, 7), 1.8)
-        restorer = AdaptiveBlurSharpnessPreprocessor(blur_laplacian_threshold=200.0)
+        restorer = AdaptiveBlurSharpnessPreprocessor(blur_sharpness_threshold=0.2)
         restored = restorer.process(blurred)
 
         blur_lap = float(cv2.Laplacian(blurred, cv2.CV_32F).var())
@@ -219,9 +290,58 @@ class RestorationTests(unittest.TestCase):
             crisp, "079206016519", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.7, 20, 1
         )
         preserved = AdaptiveBlurSharpnessPreprocessor(
-            blur_laplacian_threshold=100.0
+            blur_sharpness_threshold=0.2
         ).process(crisp)
         np.testing.assert_array_equal(preserved, crisp)
+
+    def test_adaptive_blur_sharpness_decision_is_resolution_invariant(self) -> None:
+        crisp = np.full((64, 160), 235, dtype=np.uint8)
+        cv2.putText(
+            crisp, "079206016519", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.7, 20, 1
+        )
+        upscaled = cv2.resize(
+            crisp, None, fx=4.0, fy=4.0, interpolation=cv2.INTER_CUBIC
+        )
+        restorer = AdaptiveBlurSharpnessPreprocessor(
+            blur_sharpness_threshold=1.0, measurement_long_side=160
+        )
+
+        np.testing.assert_array_equal(restorer.process(crisp), crisp)
+        np.testing.assert_array_equal(restorer.process(upscaled), upscaled)
+
+        with self.assertRaises(ValueError):
+            AdaptiveBlurSharpnessPreprocessor(measurement_long_side=0)
+
+    def test_adaptive_blur_sharpness_decision_is_contrast_invariant(self) -> None:
+        crisp = np.full((64, 160), 235, dtype=np.uint8)
+        cv2.putText(
+            crisp, "079206016519", (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.7, 20, 1
+        )
+        low_contrast = (crisp.astype(np.float32) * 0.5 + 10.0).astype(np.uint8)
+        restorer = AdaptiveBlurSharpnessPreprocessor(blur_sharpness_threshold=1.0)
+
+        np.testing.assert_array_equal(restorer.process(crisp), crisp)
+        np.testing.assert_array_equal(restorer.process(low_contrast), low_contrast)
+
+    def test_adaptive_restore_suppresses_gaussian_noise_but_keeps_clean_text(
+        self,
+    ) -> None:
+        clean = np.full((96, 256), 235, dtype=np.uint8)
+        cv2.putText(
+            clean, "TOEIC 675 HCMUTE", (8, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 25, 2
+        )
+        noise = np.random.default_rng(7).normal(0.0, 18.0, clean.shape)
+        noisy = np.clip(clean.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+        restorer = AdaptiveBlurSharpnessPreprocessor()
+
+        np.testing.assert_array_equal(restorer.process(clean), clean)
+        denoised = restorer.process(noisy)
+        error_before = float(np.mean(np.abs(noisy.astype(np.float32) - clean)))
+        error_after = float(np.mean(np.abs(denoised.astype(np.float32) - clean)))
+        self.assertLess(error_after, 0.6 * error_before)
+
+        with self.assertRaises(ValueError):
+            AdaptiveBlurSharpnessPreprocessor(gaussian_noise_sigma_threshold=0.0)
 
 
 class BinarizationAndMorphologyTests(unittest.TestCase):
@@ -239,6 +359,25 @@ class BinarizationAndMorphologyTests(unittest.TestCase):
         adaptive_mask = adaptive.process(img)
         self.assertEqual(adaptive_mask.dtype, np.uint8)
         self.assertTrue(set(np.unique(adaptive_mask).tolist()).issubset({0, 255}))
+
+    def test_isodata_matches_worked_example_from_course_slides(self) -> None:
+        histogram = np.array([0.09, 0.2, 0.1, 0.06, 0.06, 0.08, 0.35, 0.04, 0.01, 0.01])
+        threshold = iterate_isodata_threshold(histogram, initial_threshold=5.0)
+        self.assertAlmostEqual(threshold, 3.54, places=2)
+
+    def test_isodata_separates_two_intensity_groups(self) -> None:
+        img = np.full((32, 32), 200, dtype=np.uint8)
+        img[8:16, 8:16] = 40
+        self.assertAlmostEqual(compute_isodata_threshold(img), 120.0, places=3)
+
+    def test_isodata_returns_the_level_of_a_flat_image(self) -> None:
+        for level in (0, 90, 255):
+            flat = np.full((16, 16), level, dtype=np.uint8)
+            self.assertAlmostEqual(compute_isodata_threshold(flat), float(level))
+
+    def test_isodata_rejects_empty_histogram(self) -> None:
+        with self.assertRaises(ValueError):
+            iterate_isodata_threshold(np.zeros(256), initial_threshold=10.0)
 
     def test_morphology_cleanup_removes_isolated_specks(self) -> None:
         mask = np.zeros((32, 32), dtype=np.uint8)
@@ -297,6 +436,149 @@ class GeometryTests(unittest.TestCase):
 
         corrected = deskewer.process(tilted)
         self.assertLess(abs(deskewer.estimate_skew_angle(corrected)), 1.5)
+
+    def test_deskew_transform_maps_source_pixels_onto_corrected_text(self) -> None:
+        canvas = np.full((200, 400), 255, dtype=np.uint8)
+        cv2.putText(
+            canvas,
+            "HCMUTE TEXT OCR DIP",
+            (20, 110),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.1,
+            0,
+            3,
+        )
+        matrix = cv2.getRotationMatrix2D((200, 100), 9.0, 1.0)
+        skewed = cv2.warpAffine(canvas, matrix, (400, 200), borderValue=255)
+        deskewer = DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0)
+
+        corrected, transform = deskewer.process_with_transform(skewed)
+
+        self.assertIsNotNone(transform)
+        self.assertEqual(transform.shape, (3, 3))
+        np.testing.assert_array_equal(corrected, deskewer.process(skewed))
+        ys, xs = np.nonzero(skewed < 100)
+        points = np.stack([xs, ys, np.ones_like(xs)]).astype(np.float64)
+        mapped = transform @ points
+        map_x = np.round(mapped[0]).astype(int)
+        map_y = np.round(mapped[1]).astype(int)
+        inside = (map_x >= 0) & (map_x < 400) & (map_y >= 0) & (map_y < 200)
+        dark_ratio = float(np.mean(corrected[map_y[inside], map_x[inside]] < 160))
+        self.assertGreater(dark_ratio, 0.9)
+
+    def test_deskew_transform_is_none_when_image_is_left_unrotated(self) -> None:
+        blank = np.full((40, 40), 255, dtype=np.uint8)
+        corrected, transform = DeskewPreprocessor().process_with_transform(blank)
+
+        self.assertIsNone(transform)
+        np.testing.assert_array_equal(corrected, blank)
+
+
+class FlatFieldTests(unittest.TestCase):
+    def _page(self, height: int = 240, width: int = 320) -> np.ndarray:
+        page = np.full((height, width), 220, dtype=np.uint8)
+        for row in range(20, height - 10, 30):
+            page[row : row + 6, 10 : width - 10] = 40
+        return page
+
+    def _shadowed(self, page: np.ndarray) -> np.ndarray:
+        ramp = np.linspace(0.25, 1.0, page.shape[1], dtype=np.float32)
+        return (page.astype(np.float32) * ramp).astype(np.uint8)
+
+    def test_flattens_paper_brightness_on_shadowed_page(self) -> None:
+        shadowed = self._shadowed(self._page())
+
+        output = FlatFieldPreprocessor().process(shadowed)
+
+        self.assertGreater(int(shadowed[5, -20]) - int(shadowed[5, 20]), 100)
+        self.assertLess(abs(int(output[5, -20]) - int(output[5, 20])), 15)
+        self.assertGreater(int(output[5, 20]), 230)
+        self.assertLess(int(output[22, 20]), 80)
+
+    def test_leaves_evenly_lit_page_unchanged(self) -> None:
+        page = self._page()
+
+        output = FlatFieldPreprocessor().process(page)
+
+        np.testing.assert_array_equal(output, page)
+
+    def test_leaves_page_on_dark_desk_unchanged(self) -> None:
+        photo = cv2.copyMakeBorder(
+            self._page(), 60, 60, 80, 80, cv2.BORDER_CONSTANT, value=40
+        )
+
+        output = FlatFieldPreprocessor().process(photo)
+
+        np.testing.assert_array_equal(output, photo)
+
+    def test_leaves_light_text_on_dark_background_unchanged(self) -> None:
+        inverted = 255 - self._page()
+        inverted[:, 160:] = 20
+
+        output = FlatFieldPreprocessor().process(inverted)
+
+        np.testing.assert_array_equal(output, inverted)
+
+    def test_keeps_shape_of_images_larger_than_reference_side(self) -> None:
+        shadowed = self._shadowed(self._page(1800, 2400))
+
+        output = FlatFieldPreprocessor().process(shadowed)
+
+        self.assertEqual(output.shape, shadowed.shape)
+        self.assertLess(abs(int(output[5, -40]) - int(output[5, 40])), 15)
+
+    def test_rejects_invalid_parameters(self) -> None:
+        for kwargs in (
+            {"min_unevenness": -0.1},
+            {"kernel_size": 30},
+            {"reference_long_side": 0},
+            {"max_background_step": 0.0},
+        ):
+            with self.assertRaises(ValueError):
+                FlatFieldPreprocessor(**kwargs)
+
+
+class ResizeLongSideTests(unittest.TestCase):
+    def test_shrinks_oversized_image_keeping_aspect_ratio_and_reports_scale(
+        self,
+    ) -> None:
+        photo = np.full((2400, 1346, 3), 200, dtype=np.uint8)
+
+        resized, transform = ResizeLongSidePreprocessor(
+            max_long_side=1200
+        ).process_with_transform(photo)
+
+        self.assertEqual(resized.shape, (1200, 673, 3))
+        self.assertEqual(resized.dtype, np.uint8)
+        np.testing.assert_allclose(transform, np.diag([0.5, 0.5, 1.0]))
+
+    def test_leaves_image_within_limit_untouched(self) -> None:
+        image = np.arange(64 * 48, dtype=np.uint8).reshape((48, 64))
+
+        output, transform = ResizeLongSidePreprocessor(
+            max_long_side=64
+        ).process_with_transform(image)
+
+        np.testing.assert_array_equal(output, image)
+        self.assertIsNone(transform)
+        self.assertIsNot(output, image)
+
+    def test_rejects_non_positive_limit(self) -> None:
+        with self.assertRaises(ValueError):
+            ResizeLongSidePreprocessor(max_long_side=0)
+
+
+class DipPresetTests(unittest.TestCase):
+    def test_default_dip_chain_orders_geometry_first_and_skip_stages_exist(
+        self,
+    ) -> None:
+        names = [step.name for step in build_default_dip_preprocessors()]
+
+        self.assertEqual(
+            names, ["resize", "deskew", "flat_field", "adaptive_restore", "clahe"]
+        )
+        self.assertTrue(set(DEFAULT_OCR_SKIP_STAGES).issubset(names))
+        self.assertNotIn("flat_field", DEFAULT_OCR_SKIP_STAGES)
 
 
 if __name__ == "__main__":

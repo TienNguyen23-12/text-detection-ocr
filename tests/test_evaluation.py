@@ -2,6 +2,7 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -10,7 +11,11 @@ from src.core.interfaces import BaseTextDetector, BaseTextRecognizer
 from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
 from src.evaluation.benchmark import (
     BenchmarkRunner,
+    build_classical_detector_pipelines,
     build_default_benchmark_pipelines,
+)
+from src.evaluation.benchmark import (
+    main as benchmark_main,
 )
 from src.evaluation.dataset import DatasetSample, TextAnnotation
 from src.evaluation.metrics import (
@@ -21,6 +26,11 @@ from src.evaluation.metrics import (
     levenshtein_distance,
 )
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
+from src.preprocessing.presets import (
+    DEFAULT_OCR_SKIP_STAGES,
+    build_default_dip_preprocessors,
+)
+from tests.test_core import ShiftPreprocessor
 
 
 class _StubDetector(BaseTextDetector):
@@ -140,6 +150,90 @@ class OCREvaluatorTests(unittest.TestCase):
         self.assertAlmostEqual(metrics.word_error_rate, 1.0, places=5)
         self.assertAlmostEqual(compute_box_iou(gt_box_1, pred_fp), 0.0, places=5)
 
+    def test_end_to_end_cer_counts_missed_and_spurious_text(self) -> None:
+        evaluator = OCREvaluator(iou_threshold=0.5)
+        gt_box_1 = BoundingBox(x_min=10, y_min=10, x_max=60, y_max=40)
+        gt_box_2 = BoundingBox(x_min=80, y_min=10, x_max=140, y_max=40)
+        pred_tp = BoundingBox(x_min=12, y_min=10, x_max=60, y_max=40, confidence=0.9)
+        pred_fp = BoundingBox(x_min=10, y_min=70, x_max=60, y_max=100, confidence=0.6)
+        gt = [
+            [
+                RecognizedText(box=gt_box_1, text="HELLO", confidence=1.0),
+                RecognizedText(box=gt_box_2, text="WORLD", confidence=1.0),
+            ]
+        ]
+        pred = [
+            [
+                RecognizedText(box=pred_tp, text="HELO", confidence=0.9),
+                RecognizedText(box=pred_fp, text="NOISE", confidence=0.6),
+            ]
+        ]
+
+        metrics = evaluator.evaluate(pred, gt, latencies_ms=[100.0])
+
+        self.assertAlmostEqual(metrics.character_error_rate, 0.2, places=5)
+        self.assertAlmostEqual(metrics.end_to_end_cer, 1.1, places=5)
+
+    def test_end_to_end_cer_is_zero_for_perfect_predictions(self) -> None:
+        box = BoundingBox(x_min=10, y_min=10, x_max=80, y_max=40, confidence=0.9)
+        gt = [[RecognizedText(box=box, text="HCMUTE", confidence=1.0)]]
+        pred = [[RecognizedText(box=box, text="hcmute", confidence=0.9)]]
+
+        metrics = OCREvaluator().evaluate(pred, gt, latencies_ms=[10.0])
+
+        self.assertAlmostEqual(metrics.end_to_end_cer, 0.0, places=5)
+
+    def test_map_sweep_penalises_loose_boxes(self) -> None:
+        gt_box = BoundingBox(x_min=0, y_min=0, x_max=100, y_max=10)
+        loose_box = BoundingBox(x_min=0, y_min=0, x_max=68, y_max=10, confidence=0.9)
+        gt = [[RecognizedText(box=gt_box, text="A", confidence=1.0)]]
+        pred = [[RecognizedText(box=loose_box, text="A", confidence=0.9)]]
+
+        metrics = OCREvaluator(iou_threshold=0.5).evaluate(pred, gt, [10.0])
+
+        self.assertAlmostEqual(metrics.mean_average_precision, 1.0, places=5)
+        self.assertAlmostEqual(metrics.map_at_75, 0.0, places=5)
+        self.assertAlmostEqual(metrics.map_50_95, 0.4, places=5)
+
+    def test_benchmark_main_splits_dataset_dir_with_project_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            (root / "images").mkdir()
+            (root / "gt").mkdir()
+            for index in range(10):
+                image = np.full((40, 80, 3), 200, dtype=np.uint8)
+                cv2.imwrite(str(root / "images" / f"img_{index}.png"), image)
+                (root / "gt" / f"gt_img_{index}.txt").write_text(
+                    "5,5,60,5,60,25,5,25,WORD\n", encoding="utf-8"
+                )
+            with (
+                patch(
+                    "src.evaluation.benchmark.build_default_benchmark_pipelines",
+                    return_value={},
+                ),
+                patch(
+                    "src.evaluation.benchmark.BenchmarkRunner.run_suite",
+                    return_value=[],
+                ) as run_suite,
+            ):
+                exit_code = benchmark_main(["--dataset-dir", str(root)])
+
+        evaluated = run_suite.call_args.kwargs["samples"]
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(evaluated), 2)
+        self.assertEqual({sample.split for sample in evaluated}, {"test"})
+
+    def test_benchmark_main_refuses_empty_test_split(self) -> None:
+        with (
+            patch("src.evaluation.benchmark.load_merged_config", return_value={}),
+            patch(
+                "src.evaluation.benchmark.ICDAR2015DatasetLoader.load_splits_from_config",
+                return_value=([object()], [object()], []),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            benchmark_main([])
+
     def test_evaluate_rejects_mismatched_lengths(self) -> None:
         evaluator = OCREvaluator()
         with self.assertRaises(ValueError):
@@ -207,3 +301,97 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("1_classical_baseline", pipelines)
         self.assertIn("2_dip_classical", pipelines)
         self.assertEqual(len(pipelines), 2)
+
+    def test_classical_detector_comparison_varies_only_the_detector(self) -> None:
+        pipelines = build_classical_detector_pipelines()
+        self.assertEqual(
+            list(pipelines),
+            [
+                "sobel_otsu",
+                "sobel_isodata",
+                "canny",
+                "morph_gradient_otsu",
+                "morph_gradient_isodata",
+            ],
+        )
+        detector_names = {item._detector.name for item in pipelines.values()}
+        self.assertEqual(len(detector_names), len(pipelines))
+        for pipeline in pipelines.values():
+            self.assertEqual(pipeline._preprocessors, [])
+
+    def test_detector_comparison_csv_reports_only_detection_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            box = BoundingBox(x_min=15, y_min=20, x_max=95, y_max=55)
+            sample = _make_sample(
+                root,
+                "sample",
+                [TextAnnotation(box=box, transcription="HCMUTE", legible=True)],
+            )
+            results = BenchmarkRunner().compare_detectors(
+                build_classical_detector_pipelines(), [sample], root / "out"
+            )
+            csv_path = root / "out" / "detector_comparison.csv"
+            with csv_path.open("r", encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+
+        self.assertEqual(len(results), 5)
+        self.assertEqual(
+            [row["config_name"] for row in rows],
+            list(build_classical_detector_pipelines()),
+        )
+        self.assertIn("f1_score", rows[0])
+        self.assertNotIn("cer", rows[0])
+
+    def test_benchmark_main_compares_detectors_without_ocr(self) -> None:
+        with (
+            patch("src.evaluation.benchmark.load_merged_config", return_value={}),
+            patch(
+                "src.evaluation.benchmark.ICDAR2015DatasetLoader.load_splits_from_config",
+                return_value=([], [], [object()]),
+            ),
+            patch(
+                "src.evaluation.benchmark.BenchmarkRunner.compare_detectors",
+                return_value=[],
+            ) as compare_detectors,
+            patch("src.evaluation.benchmark.BenchmarkRunner.run_suite") as run_suite,
+        ):
+            exit_code = benchmark_main(["--compare-detectors"])
+
+        self.assertEqual(exit_code, 0)
+        compare_detectors.assert_called_once()
+        run_suite.assert_not_called()
+
+    def test_dip_benchmark_pipeline_uses_same_chain_as_demo_app(self) -> None:
+        pipeline = build_default_benchmark_pipelines()["2_dip_classical"]
+
+        self.assertEqual(
+            [step.name for step in pipeline._preprocessors],
+            [step.name for step in build_default_dip_preprocessors()],
+        )
+        self.assertEqual(pipeline._ocr_skip_stages, frozenset(DEFAULT_OCR_SKIP_STAGES))
+
+    def test_benchmark_scores_detections_in_source_frame_after_geometry_steps(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            gt_box = BoundingBox(x_min=15, y_min=20, x_max=95, y_max=55)
+            sample = _make_sample(
+                Path(tmp_dir),
+                "shifted",
+                [TextAnnotation(box=gt_box, transcription="HCMUTE", legible=True)],
+            )
+            shifted_box = BoundingBox(x_min=35, y_min=20, x_max=115, y_max=55)
+            pipeline = TextDetectionOCRPipeline(
+                preprocessors=[ShiftPreprocessor(20)],
+                detector=_StubDetector("shift_det", [shifted_box]),
+                recognizer=_StubRecognizer({0: ("HCMUTE", 0.9)}),
+            )
+
+            result = BenchmarkRunner(
+                evaluator=OCREvaluator(iou_threshold=0.5)
+            ).evaluate_pipeline("shifted", pipeline, [sample])
+
+            record = result.sample_records[0]
+            self.assertAlmostEqual(record.f1_score, 1.0)
+            self.assertEqual(record.predictions[0].box.as_xyxy(), gt_box.as_xyxy())

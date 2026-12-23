@@ -15,6 +15,11 @@ class BasePreprocessor(ABC):
     def process(self, image: np.ndarray) -> np.ndarray:
         raise NotImplementedError
 
+    def process_with_transform(
+        self, image: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        return self.process(image), None
+
 
 class BaseTextDetector(ABC):
     @property

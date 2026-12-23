@@ -11,12 +11,24 @@ from src.core.image_utils import (
 )
 from src.core.interfaces import BaseTextDetector
 from src.core.models import BoundingBox
+from src.preprocessing.binarization import compute_isodata_threshold
 
 
 class ClassicalMorphologyTextDetector(BaseTextDetector):
     _EDGE_METHODS: ClassVar[frozenset[str]] = frozenset(
-        {"sobel", "canny", "tophat_sobel", "sobel_stretched", "blackhat_sobel"}
+        {
+            "sobel",
+            "canny",
+            "tophat_sobel",
+            "sobel_stretched",
+            "blackhat_sobel",
+            "horizontal_hat_sobel",
+            "morph_gradient",
+        }
     )
+    _THRESHOLD_METHODS: ClassVar[frozenset[str]] = frozenset({"otsu", "isodata"})
+    _MAX_ENLARGEMENT: ClassVar[float] = 3.0
+    _MIN_LETTER_SAMPLES: ClassVar[int] = 10
 
     def __init__(
         self,
@@ -34,9 +46,16 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         nms_threshold: float = 0.4,
         suppress_border_lines: bool = False,
         open_kernel_size: tuple[int, int] = (3, 3),
+        reference_long_side: int = 1200,
+        min_letter_height: int = 0,
+        threshold_method: str = "otsu",
     ) -> None:
         if edge_method not in self._EDGE_METHODS:
             raise ValueError(f"Unsupported edge_method: {edge_method}")
+        if threshold_method not in self._THRESHOLD_METHODS:
+            raise ValueError(f"Unsupported threshold_method: {threshold_method}")
+        if edge_method == "canny" and threshold_method != "otsu":
+            raise ValueError("canny uses its own hysteresis thresholds")
         if canny_low < 0 or canny_high <= canny_low:
             raise ValueError("Require 0 <= canny_low < canny_high")
         if morph_kernel_size[0] <= 0 or morph_kernel_size[1] <= 0:
@@ -53,8 +72,13 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             raise ValueError("nms_threshold must be in [0.0, 1.0]")
         if open_kernel_size[0] <= 0 or open_kernel_size[1] <= 0:
             raise ValueError("open_kernel_size dimensions must be > 0")
+        if reference_long_side <= 0:
+            raise ValueError("reference_long_side must be > 0")
+        if min_letter_height < 0:
+            raise ValueError("min_letter_height must be >= 0")
 
         self._edge_method = edge_method
+        self._threshold_method = threshold_method
         self._canny_low = canny_low
         self._canny_high = canny_high
         self._morph_kernel_size = morph_kernel_size
@@ -68,16 +92,91 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         self._nms_threshold = nms_threshold
         self._suppress_border_lines = suppress_border_lines
         self._open_kernel_size = open_kernel_size
+        self._reference_long_side = reference_long_side
+        self._min_letter_height = min_letter_height
 
     @property
     def name(self) -> str:
-        return f"classical_{self._edge_method}"
+        if self._threshold_method == "otsu":
+            return f"classical_{self._edge_method}"
+        return f"classical_{self._edge_method}_{self._threshold_method}"
 
     def detect(self, image: np.ndarray) -> list[BoundingBox]:
         gray = to_grayscale(image)
         if float(np.ptp(gray)) < 1e-6:
             return []
 
+        working_gray = self._resize_to_working_frame(gray)
+        working_boxes = self._detect_in_working_frame(working_gray)
+        source_boxes = self._rescale_boxes(
+            working_boxes, working_gray.shape, gray.shape
+        )
+        return sort_boxes_reading_order(source_boxes)
+
+    def _resize_to_working_frame(self, gray: np.ndarray) -> np.ndarray:
+        scale = self._reference_long_side / max(gray.shape[:2])
+        if scale < 1.0:
+            return cv2.resize(
+                gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
+            )
+        if scale == 1.0 or not self._has_tiny_letters(gray):
+            return gray
+        scale = min(scale, self._MAX_ENLARGEMENT)
+        return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+
+    def _has_tiny_letters(self, gray: np.ndarray) -> bool:
+        if self._min_letter_height == 0:
+            return False
+        letter_height = self._estimate_letter_height(gray)
+        return 0.0 < letter_height < self._min_letter_height
+
+    def _estimate_letter_height(self, gray: np.ndarray) -> float:
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 17))
+        responses = [
+            cv2.morphologyEx(gray, operation, kernel, borderType=cv2.BORDER_REPLICATE)
+            for operation in (cv2.MORPH_BLACKHAT, cv2.MORPH_TOPHAT)
+        ]
+        strokes = max(
+            responses, key=lambda response: float(np.percentile(response, 98.0))
+        )
+        _, stroke_mask = cv2.threshold(
+            strokes, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
+        )
+        _, _, stats, _ = cv2.connectedComponentsWithStats(stroke_mask)
+        widths = stats[1:, cv2.CC_STAT_WIDTH]
+        heights = stats[1:, cv2.CC_STAT_HEIGHT]
+        is_letter = (
+            (heights >= 3)
+            & (heights <= gray.shape[0] * 0.25)
+            & (widths >= 2)
+            & (widths <= 3 * heights)
+        )
+        if np.count_nonzero(is_letter) < self._MIN_LETTER_SAMPLES:
+            return 0.0
+        return float(np.median(heights[is_letter]))
+
+    def _rescale_boxes(
+        self,
+        boxes: list[BoundingBox],
+        working_shape: tuple[int, ...],
+        source_shape: tuple[int, ...],
+    ) -> list[BoundingBox]:
+        if working_shape == source_shape:
+            return boxes
+        scale_y = source_shape[0] / working_shape[0]
+        scale_x = source_shape[1] / working_shape[1]
+        return [
+            BoundingBox(
+                x_min=int(round(box.x_min * scale_x)),
+                y_min=int(round(box.y_min * scale_y)),
+                x_max=min(source_shape[1], int(round(box.x_max * scale_x))),
+                y_max=min(source_shape[0], int(round(box.y_max * scale_y))),
+                confidence=box.confidence,
+            )
+            for box in boxes
+        ]
+
+    def _detect_in_working_frame(self, gray: np.ndarray) -> list[BoundingBox]:
         edge_mask = self._extract_edge_mask(gray)
         if self._suppress_border_lines:
             edge_mask = self._remove_border_lines(edge_mask)
@@ -89,7 +188,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         filtered = self._apply_nms(candidates)
         if self._suppress_border_lines:
             filtered = self._filter_tiny_fragments(filtered)
-        return sort_boxes_reading_order(filtered)
+        return filtered
 
     def _filter_tiny_fragments(self, boxes: list[BoundingBox]) -> list[BoundingBox]:
         if len(boxes) < 8:
@@ -116,33 +215,23 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             blurred = cv2.GaussianBlur(gray, (3, 3), 0.0, borderType=cv2.BORDER_REFLECT)
             return ensure_uint8(cv2.Canny(blurred, self._canny_low, self._canny_high))
 
+        if self._edge_method == "morph_gradient":
+            return self._extract_morph_gradient_mask(gray)
+
         if self._edge_method == "sobel_stretched":
             return self._extract_sobel_stretched_mask(gray)
 
         if self._edge_method == "blackhat_sobel":
-            smoothed = cv2.GaussianBlur(
+            return self._extract_hat_sobel_mask(
+                gray, hat_size=(17, 17), hat_operations=(cv2.MORPH_BLACKHAT,)
+            )
+
+        if self._edge_method == "horizontal_hat_sobel":
+            return self._extract_hat_sobel_mask(
                 gray,
-                (3, 3),
-                sigmaX=0.75,
-                sigmaY=0.75,
-                borderType=cv2.BORDER_REFLECT,
+                hat_size=(17, 1),
+                hat_operations=(cv2.MORPH_BLACKHAT, cv2.MORPH_TOPHAT),
             )
-            sobel_mask = self._extract_sobel_stretched_mask(smoothed, min_raw_grad=20.0)
-            hat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 17))
-            black_tophat = cv2.morphologyEx(
-                smoothed,
-                cv2.MORPH_BLACKHAT,
-                hat_kernel,
-                borderType=cv2.BORDER_REPLICATE,
-            )
-            global_black_mask = self._threshold_hat_response(
-                black_tophat, min_threshold=22.0
-            )
-            local_black_mask = self._threshold_hat_local(
-                black_tophat, min_signal=16.0, offset_c=-14.0
-            )
-            black_mask = cv2.bitwise_or(global_black_mask, local_black_mask)
-            return ensure_uint8(cv2.bitwise_or(sobel_mask, black_mask))
 
         sobel_mask = self._extract_sobel_mask(gray)
         if self._edge_method == "sobel":
@@ -166,6 +255,36 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         combined = cv2.bitwise_or(sobel_mask, cv2.bitwise_or(white_mask, black_mask))
         return ensure_uint8(combined)
 
+    def _extract_hat_sobel_mask(
+        self,
+        gray: np.ndarray,
+        hat_size: tuple[int, int],
+        hat_operations: tuple[int, ...],
+    ) -> np.ndarray:
+        smoothed = cv2.GaussianBlur(
+            gray,
+            (3, 3),
+            sigmaX=0.75,
+            sigmaY=0.75,
+            borderType=cv2.BORDER_REFLECT,
+        )
+        sobel_mask = self._extract_sobel_stretched_mask(smoothed, min_raw_grad=20.0)
+        hat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, hat_size)
+        hat_response = np.maximum.reduce(
+            [
+                cv2.morphologyEx(
+                    smoothed, operation, hat_kernel, borderType=cv2.BORDER_REPLICATE
+                )
+                for operation in hat_operations
+            ]
+        )
+        global_mask = self._threshold_hat_response(hat_response, min_threshold=22.0)
+        local_mask = self._threshold_hat_local(
+            hat_response, min_signal=16.0, offset_c=-14.0
+        )
+        hat_mask = cv2.bitwise_or(global_mask, local_mask)
+        return ensure_uint8(cv2.bitwise_or(sobel_mask, hat_mask))
+
     def _extract_sobel_mask(self, gray: np.ndarray) -> np.ndarray:
         grad_x = cv2.Sobel(
             to_float32(gray),
@@ -175,13 +294,33 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             ksize=3,
             borderType=cv2.BORDER_REFLECT,
         )
-        abs_grad = np.abs(grad_x)
-        max_grad = float(np.max(abs_grad))
-        if max_grad < 1e-6:
-            return np.zeros_like(gray, dtype=np.uint8)
-        scaled = ensure_uint8((abs_grad / max_grad) * 255.0)
-        _, binary = cv2.threshold(scaled, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        return self._binarize_gradient(np.abs(grad_x))
+
+    def _extract_morph_gradient_mask(self, gray: np.ndarray) -> np.ndarray:
+        gradient = cv2.morphologyEx(
+            gray,
+            cv2.MORPH_GRADIENT,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)),
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        return self._binarize_gradient(to_float32(gradient))
+
+    def _binarize_gradient(self, magnitude: np.ndarray) -> np.ndarray:
+        max_magnitude = float(np.max(magnitude))
+        if max_magnitude < 1e-6:
+            return np.zeros_like(magnitude, dtype=np.uint8)
+        scaled = ensure_uint8((magnitude / max_magnitude) * 255.0)
+        threshold = self._compute_global_threshold(scaled)
+        _, binary = cv2.threshold(scaled, threshold, 255, cv2.THRESH_BINARY)
         return ensure_uint8(binary)
+
+    def _compute_global_threshold(self, response: np.ndarray) -> float:
+        if self._threshold_method == "isodata":
+            return compute_isodata_threshold(response)
+        otsu_threshold, _ = cv2.threshold(
+            response, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
+        )
+        return float(otsu_threshold)
 
     def _extract_sobel_stretched_mask(
         self,
@@ -203,10 +342,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         if scale_ref < 1e-6:
             return np.zeros_like(gray, dtype=np.uint8)
         scaled = ensure_uint8(np.clip((abs_grad / scale_ref) * 255.0, 0.0, 255.0))
-        otsu_threshold, _ = cv2.threshold(
-            scaled, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
-        )
-        effective_threshold = max(float(otsu_threshold), min_threshold)
+        effective_threshold = max(self._compute_global_threshold(scaled), min_threshold)
         _, binary = cv2.threshold(scaled, effective_threshold, 255, cv2.THRESH_BINARY)
         if min_raw_grad > 0.0:
             raw_floor = (abs_grad >= min_raw_grad).astype(np.uint8) * 255
@@ -220,10 +356,9 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
     ) -> np.ndarray:
         if float(np.max(response)) < min_threshold:
             return np.zeros_like(response, dtype=np.uint8)
-        otsu_threshold, _ = cv2.threshold(
-            response, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
+        effective_threshold = max(
+            self._compute_global_threshold(response), min_threshold
         )
-        effective_threshold = max(float(otsu_threshold), min_threshold)
         _, binary = cv2.threshold(response, effective_threshold, 255, cv2.THRESH_BINARY)
         return ensure_uint8(binary)
 
@@ -655,3 +790,21 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             if (inter_x / float(min_w)) >= 0.25 and (inter_y / float(min_h)) >= 0.60:
                 return idx
         return None
+
+
+def build_text_proposal_detector(
+    min_letter_height: int = 10,
+) -> ClassicalMorphologyTextDetector:
+    return ClassicalMorphologyTextDetector(
+        edge_method="horizontal_hat_sobel",
+        morph_kernel_size=(15, 1),
+        open_kernel_size=(2, 2),
+        min_width=5,
+        min_height=8,
+        min_area=45,
+        max_area_ratio=0.35,
+        min_aspect_ratio=0.18,
+        max_aspect_ratio=40.0,
+        suppress_border_lines=True,
+        min_letter_height=min_letter_height,
+    )
