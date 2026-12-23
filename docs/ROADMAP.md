@@ -16,7 +16,7 @@
   8. **IIIT5K-Words** (`word_crop`) — từ cắt sẵn đa kiểu chữ / phông nền
   9. **SynthText Cropped** (`word_crop`, `max_samples=5000`) — dữ liệu chữ tổng hợp tăng cường đa ánh sáng/góc nhìn
   10. **CORD** — 800 ảnh hóa đơn
-  11. **Feedback Dataset** (`icdar`, `train_only: true`) — mẫu phản hồi người dùng lưu từ app `PyQt6`, cùng ảnh tài liệu / hóa đơn / chứng chỉ tự chụp (`data/samples/`)
+  11. **Feedback Dataset** (`icdar`, `train_only: true`) — 2 mẫu lưu từ app `PyQt6`. Hóa đơn trong `data/samples/` là ảnh lấy từ mạng (watermark Foody), chỉ dùng để thử; nhóm chưa có ảnh tự chụp
 - **Huấn luyện**: Kaggle GPU `T4 x2` (`configs/kaggle.yaml`) cho mạng **Deep CNN cơ bản (Mục 12.2)** dùng bộ đệm `uint8` RAM-pool + **Sobel Hard-Negative Mining (Mục 3.4)** + cân bằng tối đa `150,000` patch/nguồn → tải weights `.pth` & biểu đồ `loss/accuracy` về máy
 - **Đối chiếu nâng cao**: Bổ sung **OpenCV Pretrained EAST (`.pb`)** qua `cv2.dnn` chỉ để chạy so sánh benchmark & hỗ trợ Demo trên ảnh cảnh ngoài trời nền rối (không tự code/train EAST hay CRNN/CRAFT)
 - **Demo**: `PyQt6` Desktop (Ảnh / Video / Camera + dải ảnh trung gian từng bước DIP)
@@ -32,7 +32,7 @@
 | **1.3** | Mô hình Detection & OCR (Classical Morphology + Deep CNN Mục 12.2 + Tesseract + OpenCV EAST `.pb` đối chiếu) | **Tiến** (`24110352`) | Phase 4A, Phase 4B |
 | **1.4** | Cải tiến lai DIP kết hợp mô hình (tối ưu tiền xử lý ảnh & ROI trước OCR, ablation từng bước DIP) | **Tường** (`24110375`) | Phase 3A, Phase 5A |
 | **1.5** | Ứng dụng Demo Desktop `PyQt6` (Ảnh / Video / Camera + ảnh trung gian + kết quả OCR) | **Tường** (`24110375`) | Phase 5B |
-| **2.1** | Hệ thống đa tập dữ liệu, **26.577 ảnh** ở lần train v11 (**ICDAR 2015, SROIE 2019, FUNSD, CORD, TextOCR, COCO-Text v2, IIIT5K, SynthText Cropped, Feedback** + ảnh tự chụp), thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tiến** (`24110352`) | Phase 3B, Phase 4B |
+| **2.1** | Hệ thống đa tập dữ liệu, **26.577 ảnh** ở lần train v11 (**ICDAR 2015, SROIE 2019, FUNSD, CORD, TextOCR, COCO-Text v2, IIIT5K, SynthText Cropped, Feedback**; ảnh tự chụp chưa có), thống kê, split `train/val/test`, Resize/Normalize/Augmentation | **Tiến** (`24110352`) | Phase 3B, Phase 4B |
 | **2.2** | Bộ chỉ số đánh giá định lượng (`IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`) | **Tường** (`24110375`) | Phase 5A |
 | **2.3** | Phân tích trực quan ca đúng / ca sai & hạn chế của dữ liệu / thuật toán | **Tiến** (`24110352`) | Phase 5A |
 | **2.4** | So sánh định lượng các cấu hình (Baseline cổ điển vs DIP cổ điển vs DIP + Deep CNN vs OpenCV EAST `.pb`) | **Tiến** (`24110352`) | Phase 4A, Phase 5A |
@@ -155,7 +155,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
     - Thu thập & chuẩn hóa ~20–30 ảnh tài liệu / hóa đơn / biển hiệu tự chụp để kiểm thử thực tế
 - **Điều kiện xong Phase 4B**: Train xong `TextRegionCNN` trên Kaggle, tải `best_text_cnn.pth` + `history.csv` + ảnh biểu đồ và ảnh minh họa tiền xử lý về `outputs/`.
 - **Kết quả v11**: epoch tốt nhất 25 (`val_loss` 0,1985); trên 177.067 patch test: accuracy 95,94%, precision 97,75%, recall 95,54%, F1 96,63%.
-- **Còn lại**: bộ 20–30 ảnh tự chụp có nhãn (hiện có 1 ảnh); chạy lại biểu đồ phân bố dataset (hiện chỉ tính 1.775 ảnh).
+- **Còn lại**: bộ 20–30 ảnh tự chụp có nhãn (hiện chưa có ảnh nào); chạy lại biểu đồ phân bố dataset (hiện chỉ tính 1.775 ảnh).
 
 ---
 
@@ -188,13 +188,14 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 
 ---
 
-### Phase 5B — Ứng Dụng Demo Desktop `PyQt6` `[CHẠY ĐƯỢC — CÒN LỖI CẦN SỬA]`
+### Phase 5B — Ứng Dụng Demo Desktop `PyQt6` `[XONG CODE — CHƯA THỬ CAMERA THẬT]`
 - **Phụ trách chính**: **Tường** (`1.5`)
 - **Files do Tường phụ trách**:
   - `src/app/worker.py`: `PipelineWorker(QThread)` chạy `TextDetectionOCRPipeline` tách luồng để video/camera không giật
   - `src/app/qt_app.py`: `MainWindow` gồm chọn nguồn (**Ảnh / Video / Camera**), chọn cấu hình (**Baseline cổ điển / DIP + Cổ điển / DIP + Deep CNN / DIP + OpenCV EAST `.pb`**), khung ảnh/video kết quả + FPS, dải ảnh trung gian từng bước tiền xử lý DIP, bảng kết quả text OCR + độ tin cậy
 - **Điều kiện xong Phase 5B**: Mở app `PyQt6`, nạp ảnh/video/camera chạy mượt, hiển thị đủ ảnh trung gian từng bước DIP và kết quả OCR.
-- **Còn lại**: khung bị lệch trên video/camera khi khung hình nghiêng; thiếu weights CNN hoặc lỗi Tesseract không được báo; cấu hình 2 (Canny) và cấu hình 4 (EAST `320×320`) khác benchmark.
+- **Đã sửa ngày 2026-12-23**: khung bị lệch trên video/camera khi khung hình nghiêng; thiếu weights CNN hoặc lỗi Tesseract không được báo; cấu hình 2 và 4 khác benchmark (với ảnh tĩnh); app hỏi trước khi tải mẫu lên Kaggle.
+- **Còn lại**: thử với camera thật. Video/camera vẫn chạy EAST ở `320×320`.
 
 ---
 
@@ -219,7 +220,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 | **Phase 4A** *(Xong)* | Code `classical.py`, `text_region_cnn.py`, `east_pretrained.py`, `tesseract_ocr.py`, `character_cnn.py` (`feat/models`) | Thu thập ảnh tài liệu/hóa đơn/biển hiệu thực tế tự chụp |
 | **Phase 4B** *(Còn ảnh tự chụp)* | Code `config_loader.py` + `train_text_cnn.py`, chạy train Kaggle GPU (`feat/kaggle-train`) | Code `visualize_steps.py` xuất ảnh `1.2` & `3.3`, hình phân bố dataset cho `2.1` (`feat/visuals`) |
 | **Phase 5A** *(Xong code)* | Code `metrics.py` + `benchmark.py` so sánh 4 cấu hình & ca đúng/sai (`2.3`, `2.4`) (`feat/evaluation`) | Code `ablation.py` đánh giá độ bền vững & ablation DIP (`2.5`) (`feat/ablation`); vấn đáp độ đo (`2.2`) |
-| **Phase 5B** *(Còn lỗi)* | Hỗ trợ nối 4 cấu hình model vào UI | Code Demo `PyQt6` (`worker.py`, `qt_app.py`) (`feat/pyqt-demo`) |
+| **Phase 5B** *(Xong code)* | Hỗ trợ nối 4 cấu hình model vào UI | Code Demo `PyQt6` (`worker.py`, `qt_app.py`) (`feat/pyqt-demo`) |
 | **Phase 6** *(Tiếp theo)* | Khảo sát, trích dẫn IEEE, định dạng Word (`3.2`, `3.4`, `3.5`) | Ghép báo cáo 8 chương + hình bảng (`3.1`, `3.3`) |
 
 ## Lệnh Chạy Kiểm Thử Chung

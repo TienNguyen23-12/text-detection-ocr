@@ -97,10 +97,12 @@ Text detection measured on 2026-12-23 at IoU 0.5. Ground truth and predictions a
 
 | Preset | Precision, 50 FUNSD test forms | Recall | F1 | mAP | F1, 1 sample receipt |
 |---|---|---|---|---|---|
-| 1. Sobel baseline | 0.736 | 0.542 | 0.624 | 0.446 | 0.885 |
-| 2. DIP + Sobel | 0.735 | 0.537 | 0.621 | 0.443 | 0.885 |
+| 1. Sobel baseline | 0.736 | 0.542 | 0.624 | 0.43-0.45 | 0.885 |
+| 2. DIP + Sobel | 0.735 | 0.537 | 0.621 | 0.43-0.45 | 0.885 |
 | 3. DIP + Deep CNN (proposed) | 0.696 | 0.689 | 0.692 | 0.605 | **0.991** |
 | 4. DIP + pretrained EAST, 1280x1280 | 0.727 | 0.740 | **0.734** | **0.617** | 0.868 |
+
+mAP of presets 1 and 2 is a range because nearly 80% of their boxes have confidence 1.0, so the value depends on the image order; compare presets by F1. The receipt is a web image that was also used to tune the preprocessing and the detector, so its score is an illustration, not evidence on unseen images.
 
 DIP preprocessing helps preset 3 most on degraded forms: F1 rises from 0.157 to 0.702 with salt-and-pepper noise and from 0.140 to 0.702 at 8 degrees of rotation. It does not improve detection on clean forms.
 

@@ -1,6 +1,8 @@
 # Preset 2 (DIP + Canny): vì sao F1 thấp và cách `dev` khắc phục
 
-Đo ngày 2026-12-17 và 2026-12-18.
+Đo ngày 2026-12-17 và 2026-12-18, chấm trên khung gốc (chưa gộp dòng). Từ 2026-12-23, cấu hình 2 dùng Sobel thay cho Canny, nên các số dưới đây chỉ mô tả bản cũ.
+
+Chạy lại ngày 2026-12-23 từ commit `8d8ed75` và `ead9bf4`: Precision, Recall, F1, số khung, diện tích khung lớn nhất và cả bảng ảnh làm xấu của hai cột `main`, `dev` đều ra đúng như dưới đây. Hai cột có thêm Gaussian chưa kiểm lại được vì commit `131229b` không có trong kho chung. Hai dòng nhiễu nền và điểm cạnh cũng chưa kiểm được, vì kết quả phụ thuộc cách chọn vùng nền.
 
 ## Tóm tắt
 
