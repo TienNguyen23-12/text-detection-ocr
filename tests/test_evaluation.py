@@ -1,6 +1,7 @@
 import csv
 import tempfile
 import unittest
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -199,6 +200,35 @@ class OCREvaluatorTests(unittest.TestCase):
         self.assertAlmostEqual(metrics.mean_average_precision, 1.0, places=5)
         self.assertAlmostEqual(metrics.map_at_75, 0.0, places=5)
         self.assertAlmostEqual(metrics.map_50_95, 0.4, places=5)
+
+    def _map_of_single_box_images(
+        self, scored_hits: list[tuple[float, bool]]
+    ) -> tuple[float, float, float]:
+        gt_box = BoundingBox(x_min=0, y_min=0, x_max=50, y_max=20)
+        gt = [[RecognizedText(box=gt_box, text="A", confidence=1.0)]] * len(scored_hits)
+        pred = []
+        for confidence, is_hit in scored_hits:
+            y_min = 0 if is_hit else 60
+            box = BoundingBox(
+                x_min=0, y_min=y_min, x_max=50, y_max=y_min + 20, confidence=confidence
+            )
+            pred.append([RecognizedText(box=box, text="A", confidence=confidence)])
+        metrics = OCREvaluator().evaluate(pred, gt, [])
+        return metrics.mean_average_precision, metrics.map_at_75, metrics.map_50_95
+
+    def test_map_ignores_image_order_when_confidences_tie(self) -> None:
+        images = [(1.0, True), (1.0, False), (1.0, True)]
+
+        for order in permutations(images):
+            with self.subTest(order=order):
+                for value in self._map_of_single_box_images(list(order)):
+                    self.assertAlmostEqual(value, 4 / 9)
+
+    def test_map_without_ties_scores_every_box_separately(self) -> None:
+        images = [(0.9, True), (0.8, False), (0.7, True)]
+
+        for value in self._map_of_single_box_images(images):
+            self.assertAlmostEqual(value, 5 / 9)
 
     def test_prediction_on_illegible_region_is_not_a_false_positive(self) -> None:
         legible = BoundingBox(x_min=0, y_min=0, x_max=50, y_max=20, confidence=0.9)

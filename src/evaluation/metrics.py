@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from itertools import groupby
 
 import numpy as np
 
@@ -178,11 +179,10 @@ def compute_average_precision(
     precisions: list[float] = []
     recalls: list[float] = []
 
-    for _, is_tp in ordered:
-        if is_tp:
-            tp_cum += 1
-        else:
-            fp_cum += 1
+    for _, tied_items in groupby(ordered, key=lambda item: item[0]):
+        tied_flags = [is_tp for _, is_tp in tied_items]
+        tp_cum += tied_flags.count(True)
+        fp_cum += tied_flags.count(False)
         precisions.append(tp_cum / (tp_cum + fp_cum))
         recalls.append(tp_cum / total_ground_truths)
 
