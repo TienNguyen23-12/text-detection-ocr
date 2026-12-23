@@ -33,6 +33,12 @@ from src.preprocessing.presets import (
 from src.recognition import TesseractTextRecognizer, resolve_ocr_language
 
 EAST_INPUT_SIZE = 1280
+FULL_TEST_SET_SPLIT = {
+    "split_mode": "direct",
+    "train_ratio": 0.0,
+    "val_ratio": 0.0,
+    "test_ratio": 1.0,
+}
 
 
 @dataclass(frozen=True)
@@ -465,6 +471,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dataset-dir", type=Path, default=None)
     parser.add_argument(
+        "--full-test-set",
+        action="store_true",
+        help="Score every image in --dataset-dir instead of a 20%% split",
+    )
+    parser.add_argument(
         "--cnn-weights", type=Path, default=Path("outputs/best_text_cnn.pth")
     )
     parser.add_argument(
@@ -486,6 +497,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.full_test_set and args.dataset_dir is None:
+        raise ValueError("--full-test-set requires --dataset-dir")
     override_cfg = args.override_config if args.override_config.is_file() else None
     config = load_merged_config(args.base_config, override_config_path=override_cfg)
 
@@ -495,6 +508,9 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"Dataset directory not found: {args.dataset_dir}")
         dataset_entry = {"name": args.dataset_dir.name, "root": str(args.dataset_dir)}
         config = {**config, "datasets": [dataset_entry]}
+        if args.full_test_set:
+            split_config = {**config.get("dataset", {}), **FULL_TEST_SET_SPLIT}
+            config = {**config, "dataset": split_config}
 
     _, _, test_samples = loader.load_splits_from_config(config)
 
