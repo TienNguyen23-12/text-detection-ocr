@@ -18,7 +18,7 @@ from src.pipeline.train_text_cnn import (
     TextPatchDatasetBuilder,
     TextRegionCNNTrainer,
     TrainingConfig,
-    compute_box_iou,
+    compute_overlap_shares,
     load_dataset_splits_from_config,
     plot_training_history,
     save_history_csv,
@@ -235,12 +235,15 @@ class ConfigLoaderTests(unittest.TestCase):
 
 
 class PatchExtractionAndArtifactTests(unittest.TestCase):
-    def test_compute_box_iou_handles_disjoint_and_identical_boxes(self) -> None:
-        box_a = BoundingBox(x_min=10, y_min=10, x_max=50, y_max=40)
-        box_b = BoundingBox(x_min=60, y_min=50, x_max=90, y_max=80)
+    def test_overlap_share_is_relative_to_the_smaller_box(self) -> None:
+        candidate = BoundingBox(x_min=0, y_min=0, x_max=100, y_max=100)
+        text_boxes = np.array(
+            [[10, 10, 20, 20], [95, 0, 105, 10], [200, 200, 210, 210]]
+        )
 
-        self.assertAlmostEqual(compute_box_iou(box_a, box_a), 1.0, places=5)
-        self.assertAlmostEqual(compute_box_iou(box_a, box_b), 0.0, places=5)
+        shares = compute_overlap_shares(candidate, text_boxes)
+
+        np.testing.assert_allclose(shares, [1.0, 0.5, 0.0])
 
     def test_extract_patches_builds_balanced_normalized_text_and_nontext_patches(
         self,
@@ -259,7 +262,7 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
                 patch_size=(32, 64),
                 roi_padding_px=2,
                 negatives_per_image=2,
-                max_negative_iou=0.1,
+                max_negative_overlap=0.1,
                 seed=42,
                 augment_positives=True,
             )
@@ -273,6 +276,43 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
             self.assertEqual(patch_item.image.dtype, np.float32)
             self.assertGreaterEqual(float(patch_item.image.min()), 0.0)
             self.assertLessEqual(float(patch_item.image.max()), 1.0)
+
+    def test_negative_patches_exclude_boxes_that_cover_small_words(self) -> None:
+        page = np.full((400, 400), 255, dtype=np.uint8)
+        words = [
+            BoundingBox(x_min=x, y_min=y, x_max=x + 24, y_max=y + 10)
+            for y in range(20, 380, 40)
+            for x in range(20, 180, 40)
+        ]
+        for word in words:
+            page[word.y_min : word.y_max, word.x_min : word.x_max] = 100
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            image_path = Path(tmp_dir) / "dense.png"
+            cv2.imwrite(str(image_path), page)
+            sample = DatasetSample(
+                image_path=image_path,
+                gt_path=None,
+                split="train",
+                width=400,
+                height=400,
+                extension=".png",
+                annotations=[
+                    TextAnnotation(box=word, transcription="word", legible=True)
+                    for word in words
+                ],
+                source="funsd",
+            )
+            images, labels = TextPatchDatasetBuilder().extract_uint8_patches(
+                samples=[sample],
+                patch_size=(32, 64),
+                negatives_per_image=20,
+                hard_negatives_per_image=20,
+            )
+
+        negatives = images[labels == 0].reshape(int((labels == 0).sum()), -1)
+        word_pixel_share = ((negatives > 50) & (negatives < 200)).mean(axis=1)
+        self.assertGreaterEqual(len(negatives), 20)
+        self.assertLess(float(word_pixel_share.max()), 0.05)
 
     def test_extract_uint8_patches_supports_hard_negatives_and_source_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -298,7 +338,7 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
                     roi_padding_px=2,
                     negatives_per_image=2,
                     hard_negatives_per_image=2,
-                    max_negative_iou=0.1,
+                    max_negative_overlap=0.1,
                     max_patches_per_source=4,
                     seed=42,
                     augment_positives=False,
