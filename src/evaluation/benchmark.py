@@ -9,7 +9,11 @@ import numpy as np
 from src.core.image_utils import draw_ocr_overlay, map_detections_to_source_frame
 from src.core.interfaces import BasePreprocessor
 from src.core.models import EvaluationMetrics, RecognizedText
-from src.detection import ClassicalMorphologyTextDetector, OpenCVEastTextDetector
+from src.detection import (
+    ClassicalMorphologyTextDetector,
+    OpenCVEastTextDetector,
+    build_text_proposal_detector,
+)
 from src.evaluation.dataset import DatasetSample, ICDAR2015DatasetLoader
 from src.evaluation.metrics import OCREvaluator
 from src.pipeline.config_loader import load_merged_config
@@ -80,18 +84,7 @@ def build_default_benchmark_pipelines(
     if cnn_weights_path is not None and Path(cnn_weights_path).is_file():
         from src.detection import HybridCNNTextDetector
 
-        proposal_detector = ClassicalMorphologyTextDetector(
-            edge_method="blackhat_sobel",
-            morph_kernel_size=(15, 1),
-            open_kernel_size=(2, 2),
-            min_width=5,
-            min_height=8,
-            min_area=45,
-            max_area_ratio=0.35,
-            min_aspect_ratio=0.18,
-            max_aspect_ratio=40.0,
-            suppress_border_lines=True,
-        )
+        proposal_detector = build_text_proposal_detector()
         pipelines["3_dip_hybrid_cnn"] = TextDetectionOCRPipeline(
             preprocessors=build_default_dip_preprocessors(),
             detector=HybridCNNTextDetector(

@@ -153,9 +153,9 @@ class PipelineFactoryAndHelperTests(unittest.TestCase):
 
             small_path = Path(tmp) / "small_invoice.jpg"
             Image.new("RGB", (510, 660), color=(255, 255, 255)).save(small_path)
-            upscaled = load_image_bgr(small_path, max_side=1600, min_side=1200)
-            self.assertIsNotNone(upscaled)
-            self.assertEqual(max(upscaled.shape[:2]), 1200)
+            small = load_image_bgr(small_path, max_side=1600)
+            self.assertIsNotNone(small)
+            self.assertEqual(small.shape, (660, 510, 3))
 
     def test_resize_frame_for_stream_and_top_k_detector_limit(self) -> None:
         wide = np.zeros((720, 1280, 3), dtype=np.uint8)

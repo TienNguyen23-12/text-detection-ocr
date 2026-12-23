@@ -96,7 +96,6 @@ def _require_pyqt6() -> None:
 def load_image_bgr(
     path: str | Path,
     max_side: int = 1600,
-    min_side: int = 0,
 ) -> np.ndarray | None:
     try:
         with Image.open(path) as handle:
@@ -110,13 +109,6 @@ def load_image_bgr(
                     max(1, round(height * scale)),
                 )
                 oriented = oriented.resize(resized_size, Image.Resampling.LANCZOS)
-            elif min_side > 0 and longest_side < min_side:
-                scale = min_side / float(max(1, longest_side))
-                resized_size = (
-                    max(1, round(width * scale)),
-                    max(1, round(height * scale)),
-                )
-                oriented = oriented.resize(resized_size, Image.Resampling.BICUBIC)
             rgb = np.asarray(oriented, dtype=np.uint8)
             return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     except (OSError, ValueError):
@@ -608,7 +600,7 @@ class MainWindow(_WindowBase):
         )
         if not selected:
             return
-        image = load_image_bgr(selected, max_side=2200, min_side=1200)
+        image = load_image_bgr(selected, max_side=2200)
         if image is None:
             QMessageBox.warning(self, "Lỗi đọc ảnh", f"Không thể đọc ảnh: {selected}")
             return

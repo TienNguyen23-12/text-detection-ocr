@@ -357,7 +357,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     from src.app.worker import resolve_tesseract_cmd
-    from src.detection import ClassicalMorphologyTextDetector, HybridCNNTextDetector
+    from src.detection import HybridCNNTextDetector, build_text_proposal_detector
     from src.evaluation.dataset import ICDAR2015DatasetLoader
     from src.evaluation.metrics import OCREvaluator
     from src.recognition import TesseractTextRecognizer, resolve_ocr_language
@@ -387,18 +387,7 @@ def main(argv: list[str] | None = None) -> int:
         images.append(image)
         ground_truths.append(gt_items)
 
-    proposal_detector = ClassicalMorphologyTextDetector(
-        edge_method="blackhat_sobel",
-        morph_kernel_size=(15, 1),
-        open_kernel_size=(2, 2),
-        min_width=5,
-        min_height=8,
-        min_area=45,
-        max_area_ratio=0.35,
-        min_aspect_ratio=0.18,
-        max_aspect_ratio=40.0,
-        suppress_border_lines=True,
-    )
+    proposal_detector = build_text_proposal_detector()
     detector: BaseTextDetector = (
         HybridCNNTextDetector(
             proposal_detector=proposal_detector,

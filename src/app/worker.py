@@ -21,6 +21,7 @@ from src.detection import (
     ClassicalMorphologyTextDetector,
     HybridCNNTextDetector,
     OpenCVEastTextDetector,
+    build_text_proposal_detector,
 )
 from src.pipeline.config_loader import load_merged_config
 from src.pipeline.feedback_sync import (
@@ -285,18 +286,7 @@ class PipelineFactory:
                 if cnn_weights_path is not None
                 else self.find_default_cnn_weights()
             )
-            proposal_detector = ClassicalMorphologyTextDetector(
-                edge_method="blackhat_sobel",
-                morph_kernel_size=(15, 1),
-                open_kernel_size=(2, 2),
-                min_width=5,
-                min_height=8,
-                min_area=45,
-                max_area_ratio=0.35,
-                min_aspect_ratio=0.18,
-                max_aspect_ratio=40.0,
-                suppress_border_lines=True,
-            )
+            proposal_detector = build_text_proposal_detector()
             return HybridCNNTextDetector(
                 proposal_detector=proposal_detector,
                 weights_path=resolved_weights,
