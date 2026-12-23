@@ -159,7 +159,7 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 
 ---
 
-### Phase 5A — Bộ Đánh Giá, So Sánh 4 Cấu Hình & Ablation `[XONG CODE — CHƯA CHẠY ĐỦ TẬP TEST]`
+### Phase 5A — Bộ Đánh Giá, So Sánh 4 Cấu Hình & Ablation `[XONG CODE — ĐÃ ĐO 50 BIỂU MẪU FUNSD, CHƯA ĐO HÓA ĐƠN]`
 - **Phụ trách song song theo file (tách file rõ để không xung đột git)**:
   - **Tiến** (`2.3`, `2.4`, viết code độ đo cho `2.2`):
     - `src/evaluation/metrics.py` (`OCREvaluator` kế thừa `BaseEvaluator`: `IoU`, `Precision`, `Recall`, `F1`, `mAP`, `Word Accuracy`, `CER`, `WER`, `FPS`)
@@ -184,7 +184,18 @@ Phase 2: Core OOP/SOLID (Tiến: models/interfaces/pipeline | Tường: image_ut
 | 4. DIP + EAST `.pb` | 0,727 / 0,740 / **0,734** | 0,868 |
 
 - **Độ bền của cấu hình 3 trên 50 biểu mẫu** (không DIP → có DIP): muối tiêu 0,157 → 0,702; nghiêng 8° 0,140 → 0,702; các điều kiện khác DIP không cải thiện (nhiễu Gauss 0,700 → 0,674).
-- **Còn lại**: chạy benchmark có OCR trên phần test của hóa đơn và biểu mẫu; chạy ablation trên ảnh xấu; xuất ma trận nhầm lẫn của CNN.
+- **Kết quả đọc chữ ngày 2026-12-23**, 50 biểu mẫu FUNSD test (cần `data/models/tessdata/eng.traineddata`):
+
+| Cấu hình | CER đầu-cuối | CER dòng đã khớp | Tỉ lệ dòng khớp đọc đúng hết |
+| :--- | :--- | :--- | :--- |
+| 1. Baseline Sobel | 0,960 | 0,139 | **0,576** |
+| 2. DIP + Sobel | 0,985 | 0,137 | 0,575 |
+| 3. DIP + Deep CNN | **0,601** | **0,119** | 0,511 |
+| 4. DIP + EAST `.pb` | 0,865 | 0,440 | 0,208 |
+
+- **Cấu hình 3 thua ở đâu**: thua EAST ở precision, recall, F1 và mAP; precision thấp nhất trong 4 cấu hình; tỉ lệ dòng đọc đúng hết thấp hơn cấu hình 1 và 2. CER đầu-cuối 0,601 gồm chữ bỏ sót 0,350, khung thừa 0,173 và đọc sai 0,078.
+- **Ablation tìm khung của cấu hình 3 trên 7 loại ảnh** (bảng đầy đủ trong `README.md`): bỏ chỉnh nghiêng thì F1 ảnh nghiêng còn 0,140; bỏ khôi phục thích nghi thì F1 ảnh muối tiêu còn 0,158; flat-field không đổi điểm nào, CLAHE đổi F1 nhiều nhất 0,001; lọc Wiener chỉ có lợi với ảnh mờ chuyển động (0,635 → 0,661) và làm hỏng các loại còn lại. Không đánh giá được bước resize vì mọi biểu mẫu chỉ dài 1000 px.
+- **Còn lại**: chạy benchmark có OCR trên phần test của hóa đơn; đo bước resize trên ảnh dài hơn 1200 px; xuất ma trận nhầm lẫn của CNN.
 
 ---
 

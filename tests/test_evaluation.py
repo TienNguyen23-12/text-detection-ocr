@@ -251,7 +251,9 @@ class OCREvaluatorTests(unittest.TestCase):
         self.assertAlmostEqual(metrics.character_error_rate, 0.0)
         self.assertAlmostEqual(metrics.end_to_end_cer, 0.0)
 
-    def test_benchmark_main_splits_dataset_dir_with_project_configs(self) -> None:
+    def _run_benchmark_main_on_ten_images(
+        self, extra_args: list[str]
+    ) -> list[DatasetSample]:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             (root / "images").mkdir()
@@ -272,12 +274,29 @@ class OCREvaluatorTests(unittest.TestCase):
                     return_value=[],
                 ) as run_suite,
             ):
-                exit_code = benchmark_main(["--dataset-dir", str(root)])
+                exit_code = benchmark_main(["--dataset-dir", str(root), *extra_args])
 
-        evaluated = run_suite.call_args.kwargs["samples"]
         self.assertEqual(exit_code, 0)
+        return run_suite.call_args.kwargs["samples"]
+
+    def test_benchmark_main_splits_dataset_dir_with_project_configs(self) -> None:
+        evaluated = self._run_benchmark_main_on_ten_images([])
+
         self.assertEqual(len(evaluated), 2)
         self.assertEqual({sample.split for sample in evaluated}, {"test"})
+
+    def test_benchmark_main_scores_every_image_of_a_held_out_folder(self) -> None:
+        evaluated = self._run_benchmark_main_on_ten_images(["--full-test-set"])
+
+        self.assertEqual(
+            {sample.image_path.name for sample in evaluated},
+            {f"img_{index}.png" for index in range(10)},
+        )
+        self.assertEqual({sample.split for sample in evaluated}, {"test"})
+
+    def test_benchmark_main_rejects_full_test_set_without_dataset_dir(self) -> None:
+        with self.assertRaises(ValueError):
+            benchmark_main(["--full-test-set"])
 
     def test_benchmark_main_refuses_empty_test_split(self) -> None:
         with (
@@ -447,6 +466,12 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("1_classical_baseline", pipelines)
         self.assertIn("2_dip_classical", pipelines)
         self.assertEqual(len(pipelines), 2)
+
+    def test_benchmark_pipelines_report_missing_model_files(self) -> None:
+        missing = Path("missing_model_file")
+        for argument in ("cnn_weights_path", "east_model_path"):
+            with self.subTest(argument), self.assertRaises(FileNotFoundError):
+                build_default_benchmark_pipelines(**{argument: missing})
 
     def test_classical_detector_comparison_varies_only_the_detector(self) -> None:
         pipelines = build_classical_detector_pipelines()
