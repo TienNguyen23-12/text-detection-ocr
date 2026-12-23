@@ -10,7 +10,8 @@ from typing import Any, ClassVar
 
 from PIL import Image
 
-from src.core.models import BoundingBox
+from src.core.models import BoundingBox, RecognizedText
+from src.evaluation.metrics import ILLEGIBLE_TEXT
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,19 @@ class TextAnnotation:
     box: BoundingBox
     transcription: str
     legible: bool
+
+
+def annotations_to_ground_truths(
+    annotations: list[TextAnnotation],
+) -> list[RecognizedText]:
+    return [
+        RecognizedText(
+            box=ann.box,
+            text=ann.transcription if ann.legible else ILLEGIBLE_TEXT,
+            confidence=1.0,
+        )
+        for ann in annotations
+    ]
 
 
 @dataclass(frozen=True)
@@ -871,7 +885,7 @@ class ICDAR2015DatasetLoader:
                     annotations=[
                         TextAnnotation(
                             box=box,
-                            transcription=image_path.stem,
+                            transcription="",
                             legible=True,
                         )
                     ],
