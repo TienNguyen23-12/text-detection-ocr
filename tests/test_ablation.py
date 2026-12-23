@@ -1,4 +1,5 @@
 import csv
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,7 +7,6 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
-import torch
 
 from src.core.interfaces import BaseEvaluator, BaseTextDetector, BaseTextRecognizer
 from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
@@ -25,6 +25,8 @@ from src.preprocessing import (
 )
 from src.preprocessing.presets import build_default_dip_preprocessors
 from tests.test_core import ShiftPreprocessor
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
 
 
 class StubTextDetector(BaseTextDetector):
@@ -213,6 +215,8 @@ class AblationRunnerTests(unittest.TestCase):
             self.assertAlmostEqual(item.metrics.f1_score, 1.0)
 
     def _run_ablation_main(self, extra_args: list[str]) -> dict[str, set[str]]:
+        import torch
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "images").mkdir()
@@ -240,22 +244,26 @@ class AblationRunnerTests(unittest.TestCase):
                     }
             return conditions
 
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
     def test_main_measures_ablation_on_clean_images_by_default(self) -> None:
         conditions = self._run_ablation_main([])
 
         self.assertEqual(conditions["ablation"], {"clean"})
         self.assertEqual(len(conditions["robustness"]), 7)
 
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
     def test_main_limits_both_experiments_to_selected_conditions(self) -> None:
         conditions = self._run_ablation_main(["--conditions", "clean", "rotated"])
 
         self.assertEqual(conditions["ablation"], {"clean", "rotated"})
         self.assertEqual(conditions["robustness"], {"clean", "rotated"})
 
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
     def test_main_reports_missing_cnn_weights(self) -> None:
         with self.assertRaises(FileNotFoundError):
             self._run_ablation_main(["--cnn-weights", "missing_weights.pth"])
 
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
     def test_main_rejects_unknown_condition_name(self) -> None:
         with self.assertRaises(SystemExit):
             self._run_ablation_main(["--conditions", "foggy"])

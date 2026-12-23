@@ -1,4 +1,5 @@
 import csv
+import importlib.util
 import tempfile
 import unittest
 from itertools import permutations
@@ -37,6 +38,8 @@ from src.preprocessing.presets import (
     build_default_dip_preprocessors,
 )
 from tests.test_core import ShiftPreprocessor
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
 
 
 class _StubDetector(BaseTextDetector):
@@ -497,11 +500,14 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("2_dip_classical", pipelines)
         self.assertEqual(len(pipelines), 2)
 
-    def test_benchmark_pipelines_report_missing_model_files(self) -> None:
-        missing = Path("missing_model_file")
-        for argument in ("cnn_weights_path", "east_model_path"):
-            with self.subTest(argument), self.assertRaises(FileNotFoundError):
-                build_default_benchmark_pipelines(**{argument: missing})
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
+    def test_benchmark_pipelines_report_missing_cnn_weights(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            build_default_benchmark_pipelines(cnn_weights_path=Path("missing.pth"))
+
+    def test_benchmark_pipelines_report_missing_east_model(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            build_default_benchmark_pipelines(east_model_path=Path("missing.pb"))
 
     def test_classical_detector_comparison_varies_only_the_detector(self) -> None:
         pipelines = build_classical_detector_pipelines()
