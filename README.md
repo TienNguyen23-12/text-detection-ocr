@@ -85,11 +85,15 @@ kaggle kernels output tiennguyen2312/xlas-hcm-ute -p outputs
 ```powershell
 python -m src.app.qt_app
 python -m src.evaluation.benchmark --dataset-dir <dataset folder>
+python -m src.evaluation.benchmark --dataset-dir <test folder> --full-test-set
 python -m src.evaluation.ablation --dataset-dir <dataset folder>
+python -m src.evaluation.ablation --dataset-dir <test folder> --detection-only --conditions clean rotated
 python -m src.pipeline.train_text_cnn
 ```
 
-Without `--dataset-dir`, the benchmark reads the Kaggle paths in `configs/kaggle.yaml`. With it, the benchmark splits the folder again and keeps 20% of the images as the test set.
+Without `--dataset-dir`, the benchmark reads the Kaggle paths in `configs/kaggle.yaml`. With it, the benchmark splits the folder again and keeps 20% of the images as the test set. Add `--full-test-set` when the folder is already a held-out test set, so every image is scored.
+
+The ablation always uses every image in the folder. `--conditions` picks the degradations for both experiments (`clean`, `salt_pepper`, `gaussian_noise`, `motion_blur`, `low_light`, `uneven_illumination`, `rotated`); `--detection-only` skips OCR.
 
 ## Results
 
@@ -97,11 +101,46 @@ Text detection measured on 2026-12-23 at IoU 0.5. Ground truth and predictions a
 
 | Preset | Precision, 50 FUNSD test forms | Recall | F1 | mAP | F1, 1 sample receipt |
 |---|---|---|---|---|---|
-| 1. Sobel baseline | 0.736 | 0.542 | 0.624 | 0.446 | 0.885 |
-| 2. DIP + Sobel | 0.735 | 0.537 | 0.621 | 0.443 | 0.885 |
+| 1. Sobel baseline | 0.736 | 0.542 | 0.624 | 0.43-0.45 | 0.885 |
+| 2. DIP + Sobel | 0.735 | 0.537 | 0.621 | 0.43-0.45 | 0.885 |
 | 3. DIP + Deep CNN (proposed) | 0.696 | 0.689 | 0.692 | 0.605 | **0.991** |
 | 4. DIP + pretrained EAST, 1280x1280 | 0.727 | 0.740 | **0.734** | **0.617** | 0.868 |
 
+mAP of presets 1 and 2 is a range because nearly 80% of their boxes have confidence 1.0, so the value depends on the image order; compare presets by F1. The receipt is a web image that was also used to tune the preprocessing and the detector, so its score is an illustration, not evidence on unseen images.
+
 DIP preprocessing helps preset 3 most on degraded forms: F1 rises from 0.157 to 0.702 with salt-and-pepper noise and from 0.140 to 0.702 at 8 degrees of rotation. It does not improve detection on clean forms.
 
-The demo uses the same detector settings as this table for still images. Camera and video run EAST at 320x320 to stay responsive, so preset 4 misses more small text there. OCR accuracy has not been measured on a full test set yet.
+The demo uses the same detector settings as this table for still images. Camera and video run EAST at 320x320 to stay responsive, so preset 4 misses more small text there.
+
+### Reading accuracy, 50 FUNSD test forms
+
+| Preset | End-to-end CER | CER, matched lines | WER, matched lines | Matched lines read exactly |
+|---|---|---|---|---|
+| 1. Sobel baseline | 0.960 | 0.139 | 0.393 | **0.576** |
+| 2. DIP + Sobel | 0.985 | 0.137 | 0.398 | 0.575 |
+| 3. DIP + Deep CNN (proposed) | **0.601** | **0.119** | **0.358** | 0.511 |
+| 4. DIP + pretrained EAST, 1280x1280 | 0.865 | 0.440 | 1.076 | 0.208 |
+
+End-to-end CER also counts missed lines and false boxes. The proposed preset 3 has the lowest value, but 0.601 is still high: missed text adds 0.350, false boxes 0.173 and misread characters 0.078. It loses to EAST on precision, recall, F1 and mAP, has the lowest precision of the four presets, and reads a smaller share of its matched lines exactly than presets 1 and 2.
+
+These numbers need `data/models/tessdata/eng.traineddata`. Without it Tesseract uses its bundled model and the CER changes.
+
+### DIP ablation on degraded forms
+
+Detection F1 of preset 3 on the same 50 forms. Each "without" row removes one step from the full chain.
+
+| Preprocessing | Clean | Salt-pepper | Gaussian | Motion blur | Low light | Uneven light | Rotated 8° |
+|---|---|---|---|---|---|---|---|
+| None | 0.693 | 0.157 | **0.700** | 0.639 | 0.705 | 0.690 | 0.140 |
+| Full DIP | 0.692 | **0.702** | 0.674 | 0.635 | 0.700 | 0.688 | 0.702 |
+| Without deskew | 0.693 | **0.702** | 0.671 | 0.640 | **0.706** | 0.689 | 0.140 |
+| Without adaptive restore | 0.692 | 0.158 | 0.690 | 0.635 | 0.700 | 0.688 | 0.702 |
+| Without flat-field | 0.692 | **0.702** | 0.674 | 0.635 | 0.700 | 0.688 | 0.702 |
+| Without CLAHE | 0.692 | 0.701 | 0.674 | 0.636 | 0.700 | 0.688 | **0.703** |
+| Homomorphic instead of flat-field | **0.694** | 0.696 | 0.691 | 0.604 | 0.686 | **0.692** | 0.695 |
+| Deskew + Wiener + CLAHE | 0.214 | 0.011 | 0.182 | **0.661** | 0.223 | 0.189 | 0.213 |
+
+- Deskew and adaptive restore bring all of the gain, each on one condition. Adaptive restore costs F1 under Gaussian noise.
+- Flat-field changes no score here, and CLAHE changes F1 by at most 0.001.
+- Wiener helps only on motion blur, the condition it is set for, and breaks detection everywhere else.
+- The resize step cannot be judged on this set: every form is 1000 px long, below its 1200 px limit.
