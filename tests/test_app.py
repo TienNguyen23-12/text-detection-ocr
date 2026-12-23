@@ -1,8 +1,10 @@
 import importlib.util
+import json
 import os
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -28,6 +30,7 @@ from src.app.worker import (
     PipelineWorker,
     SafeRecognizerWrapper,
     TopKDetectorWrapper,
+    build_default_feedback_workflow,
     extract_display_artifacts,
     format_stage_caption,
     resize_frame_for_stream,
@@ -584,8 +587,117 @@ class PyQt6AppTests(unittest.TestCase):
             self.assertEqual(len(gt_files), 1)
             self.assertIn("HCMUTE OCR", gt_files[0].read_text(encoding="utf-8"))
 
-            window.close()
+            with self._answer_upload_question("Yes") as question:
+                window.close()
+            question.assert_called_once()
             self.assertGreaterEqual(len(runner.commands), 1)
+
+    def _answer_upload_question(self, answer: str) -> Any:
+        from PyQt6.QtWidgets import QMessageBox
+
+        return patch(
+            "src.app.qt_app.QMessageBox.question",
+            return_value=getattr(QMessageBox.StandardButton, answer),
+        )
+
+    def _build_shipped_workflow(
+        self,
+        root: Path,
+        runner: FakeSyncRunner,
+        **overrides: Any,
+    ) -> FeedbackRetrainWorkflow:
+        kernel_dir = root / "kernel"
+        kernel_dir.mkdir()
+        (kernel_dir / "kernel-metadata.json").write_text(
+            json.dumps({"dataset_sources": []}), encoding="utf-8"
+        )
+        config = replace(
+            build_default_feedback_workflow().config,
+            dataset_dir=root / "feedback",
+            kernel_dir=kernel_dir,
+            **overrides,
+        )
+        return FeedbackRetrainWorkflow(
+            config=config,
+            kaggle_client=KaggleSyncClient(config=config, runner=runner),
+        )
+
+    def _build_verified_result(self) -> PipelineResult:
+        image = self._build_document_image()
+        return PipelineResult(
+            source_image=image,
+            preprocessed_image=image,
+            detections=[
+                RecognizedText(
+                    box=BoundingBox(x_min=8, y_min=10, x_max=150, y_max=60),
+                    text="HCMUTE OCR",
+                    confidence=0.9,
+                )
+            ],
+            artifacts=[],
+            elapsed_ms=1.0,
+        )
+
+    def test_closing_window_uploads_pending_samples_only_after_approval(self) -> None:
+        for answer, expected in (
+            ("No", []),
+            ("Yes", [["datasets", "create"], ["kernels", "push"]]),
+        ):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as tmp:
+                runner = FakeSyncRunner()
+                workflow = self._build_shipped_workflow(Path(tmp), runner)
+                workflow.save_and_process(self._build_verified_result())
+                window = MainWindow(feedback_workflow=workflow)
+                with self._answer_upload_question(answer) as question:
+                    window.close()
+
+                question.assert_called_once()
+                prompt = question.call_args.args[2]
+                self.assertIn(workflow.config.dataset_slug, prompt)
+                self.assertIn("huấn luyện", prompt)
+                self.assertEqual([item[1:3] for item in runner.commands], expected)
+                pending = workflow.store.get_sync_state()["pending_samples"]
+                self.assertEqual(pending, 0 if expected else 1)
+
+    def test_closing_window_stays_silent_when_auto_push_is_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = FakeSyncRunner()
+            workflow = self._build_shipped_workflow(
+                Path(tmp), runner, auto_push_dataset=False
+            )
+            workflow.save_and_process(self._build_verified_result())
+            window = MainWindow(feedback_workflow=workflow)
+            with self._answer_upload_question("Yes") as question:
+                window.close()
+
+            question.assert_not_called()
+            self.assertEqual(runner.commands, [])
+
+    def test_full_feedback_batch_uploads_only_after_approval(self) -> None:
+        for answer, uploads in (("No", False), ("Yes", True)):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as tmp:
+                runner = FakeSyncRunner()
+                workflow = self._build_shipped_workflow(
+                    Path(tmp), runner, batch_sync_threshold=2
+                )
+                window = MainWindow(feedback_workflow=workflow)
+                window._on_result_ready(self._build_verified_result(), 1.0)
+                with self._answer_upload_question(answer) as question:
+                    window._save_feedback_sample()
+                    self.assertTrue(window._feedback_worker.wait(5000))
+                    self._app.processEvents()
+                    question.assert_not_called()
+                    self.assertEqual(runner.commands, [])
+
+                    window._save_feedback_sample()
+                    self.assertTrue(window._feedback_worker.wait(5000))
+                    self._app.processEvents()
+                    question.assert_called_once()
+
+                self.assertEqual(bool(runner.commands), uploads)
+                self.assertEqual(workflow.store.count_samples(), 2)
+                with self._answer_upload_question("No"):
+                    window.close()
 
     def test_stream_draws_boxes_on_tilted_text_in_source_frame(self) -> None:
         width, height = 640, 480

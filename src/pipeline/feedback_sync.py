@@ -714,6 +714,23 @@ class FeedbackRetrainWorkflow:
     def config(self) -> KaggleSyncConfig:
         return self._config
 
+    @property
+    def pending_samples(self) -> int:
+        return int(self._store.get_sync_state().get("pending_samples", 0))
+
+    @property
+    def _auto_sync_enabled(self) -> bool:
+        return self._config.auto_push_dataset and bool(self._config.dataset_slug)
+
+    def needs_batch_sync(self, pending_samples: int) -> bool:
+        return (
+            self._auto_sync_enabled
+            and pending_samples >= self._config.batch_sync_threshold
+        )
+
+    def needs_exit_sync(self) -> bool:
+        return self._auto_sync_enabled and self.pending_samples > 0
+
     def save_and_process(
         self,
         result: PipelineResult,
@@ -721,6 +738,7 @@ class FeedbackRetrainWorkflow:
         force_sync: bool = False,
         trigger_training: bool | None = None,
         sample_id: str | None = None,
+        allow_sync: bool = True,
     ) -> FeedbackWorkflowResult:
         record = self._store.save_pipeline_result(
             result=result,
@@ -729,9 +747,7 @@ class FeedbackRetrainWorkflow:
             sample_id=sample_id,
         )
         should_push = force_sync or (
-            self._config.auto_push_dataset
-            and bool(self._config.dataset_slug)
-            and record.pending_samples >= self._config.batch_sync_threshold
+            allow_sync and self.needs_batch_sync(record.pending_samples)
         )
         if not should_push:
             return FeedbackWorkflowResult(
@@ -836,10 +852,7 @@ class FeedbackRetrainWorkflow:
         version_message: str | None = None,
         trigger_training: bool | None = None,
     ) -> tuple[SyncActionResult, SyncActionResult | None] | None:
-        state = self._store.get_sync_state()
-        if int(state.get("pending_samples", 0)) <= 0:
-            return None
-        if not self._config.dataset_slug:
+        if not self.needs_exit_sync():
             return None
         return self.sync_pending_dataset(
             version_message=version_message,

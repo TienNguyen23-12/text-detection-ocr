@@ -647,6 +647,45 @@ class FeedbackRetrainWorkflowTests(unittest.TestCase):
             self.assertIsNone(train_res)
             self.assertEqual(workflow.store.get_sync_state()["pending_samples"], 0)
 
+    def test_flush_pending_on_exit_respects_disabled_auto_push(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            runner = _FakeCommandRunner([])
+            config = KaggleSyncConfig(
+                dataset_dir=Path(tmp_dir) / "feedback_dataset",
+                dataset_slug="owner/ocr-feedback",
+                auto_push_dataset=False,
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=runner),
+            )
+            workflow.save_and_process(_make_sample_pipeline_result())
+
+            self.assertFalse(workflow.needs_exit_sync())
+            self.assertIsNone(workflow.flush_pending_on_exit())
+            self.assertEqual(runner.commands, [])
+            self.assertEqual(workflow.pending_samples, 1)
+
+    def test_save_without_sync_permission_keeps_full_batch_local(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            runner = _FakeCommandRunner([])
+            config = KaggleSyncConfig(
+                dataset_dir=Path(tmp_dir) / "feedback_dataset",
+                dataset_slug="owner/ocr-feedback",
+                batch_sync_threshold=1,
+            )
+            workflow = FeedbackRetrainWorkflow(
+                config=config,
+                kaggle_client=KaggleSyncClient(config=config, runner=runner),
+            )
+            outcome = workflow.save_and_process(
+                _make_sample_pipeline_result(), allow_sync=False
+            )
+
+            self.assertFalse(outcome.dataset_pushed)
+            self.assertEqual(outcome.pending_samples, 1)
+            self.assertEqual(runner.commands, [])
+
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
 class HybridDetectorReloadTests(unittest.TestCase):

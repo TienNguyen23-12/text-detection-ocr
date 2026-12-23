@@ -590,6 +590,7 @@ class FeedbackSyncWorker(_ThreadBase):
         action: str,
         result: PipelineResult | None = None,
         detections_override: list[RecognizedText] | None = None,
+        upload_approved: bool = False,
         poll_interval_seconds: float = 30.0,
         timeout_seconds: float = 1800.0,
         parent: Any | None = None,
@@ -602,6 +603,7 @@ class FeedbackSyncWorker(_ThreadBase):
         self._action = action
         self._result = result
         self._detections_override = detections_override
+        self._upload_approved = upload_approved
         self._poll_interval_seconds = poll_interval_seconds
         self._timeout_seconds = timeout_seconds
         self._stop_event = threading.Event()
@@ -619,6 +621,7 @@ class FeedbackSyncWorker(_ThreadBase):
                 workflow_result = self._workflow.save_and_process(
                     result=self._result,
                     detections_override=self._detections_override,
+                    allow_sync=self._upload_approved,
                 )
                 self.save_completed.emit(workflow_result)
                 return
