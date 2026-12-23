@@ -135,6 +135,11 @@ def compute_average_precision(
     return float(np.clip(area, 0.0, 1.0))
 
 
+MAP_SWEEP_THRESHOLDS: tuple[float, ...] = tuple(
+    round(0.5 + 0.05 * step, 2) for step in range(10)
+)
+
+
 class OCREvaluator(BaseEvaluator):
     def __init__(
         self,
@@ -173,15 +178,27 @@ class OCREvaluator(BaseEvaluator):
         ious: list[float] = []
         scored_flags: list[tuple[float, bool]] = []
         matched_pairs_all: list[tuple[RecognizedText, RecognizedText]] = []
+        unmatched_text_lengths = 0
+        gt_char_total = 0
+        sweep_flags: dict[float, list[tuple[float, bool]]] = {
+            threshold: [] for threshold in MAP_SWEEP_THRESHOLDS
+        }
 
         for pred_list, gt_list in zip(predictions, ground_truths, strict=True):
             filtered_gt = self._filter_ground_truths(gt_list)
             total_gt += len(filtered_gt)
+            gt_char_total += sum(self._normalized_length(item) for item in filtered_gt)
             ordered_preds = sorted(
                 pred_list, key=lambda item: item.box.confidence, reverse=True
             )
             matched, tp_flags = match_predictions_to_ground_truth(
                 ordered_preds, filtered_gt, iou_threshold=self._iou_threshold
+            )
+            matched_gt_ids = {id(gt_item) for _, gt_item, _ in matched}
+            unmatched_text_lengths += sum(
+                self._normalized_length(item)
+                for item in filtered_gt
+                if id(item) not in matched_gt_ids
             )
             for pred_item, gt_item, iou in matched:
                 ious.append(iou)
@@ -192,6 +209,17 @@ class OCREvaluator(BaseEvaluator):
                     total_tp += 1
                 else:
                     total_fp += 1
+                    unmatched_text_lengths += self._normalized_length(pred_item)
+            for threshold in MAP_SWEEP_THRESHOLDS:
+                _, sweep_tp_flags = match_predictions_to_ground_truth(
+                    ordered_preds, filtered_gt, iou_threshold=threshold
+                )
+                sweep_flags[threshold].extend(
+                    (pred_item.box.confidence, is_tp)
+                    for pred_item, is_tp in zip(
+                        ordered_preds, sweep_tp_flags, strict=True
+                    )
+                )
 
         total_preds = total_tp + total_fp
         precision = (total_tp / total_preds) if total_preds > 0 else 0.0
@@ -203,8 +231,17 @@ class OCREvaluator(BaseEvaluator):
         )
         mean_iou = float(np.mean(ious)) if ious else 0.0
         mean_ap = compute_average_precision(scored_flags, total_gt)
+        sweep_ap = [
+            compute_average_precision(flags, total_gt) for flags in sweep_flags.values()
+        ]
 
         word_accuracy, cer, wer = self._compute_recognition_metrics(matched_pairs_all)
+        matched_char_distance = self._matched_char_distance(matched_pairs_all)
+        end_to_end_cer = (
+            (matched_char_distance + unmatched_text_lengths) / gt_char_total
+            if gt_char_total > 0
+            else 0.0
+        )
         fps = self._compute_fps(latencies_ms)
 
         return EvaluationMetrics(
@@ -217,6 +254,23 @@ class OCREvaluator(BaseEvaluator):
             fps=fps,
             mean_average_precision=mean_ap,
             word_error_rate=wer,
+            end_to_end_cer=float(end_to_end_cer),
+            map_at_75=float(sweep_ap[MAP_SWEEP_THRESHOLDS.index(0.75)]),
+            map_50_95=float(np.mean(sweep_ap)),
+        )
+
+    def _normalized_length(self, item: RecognizedText) -> int:
+        return len(normalize_ocr_text(item.text, case_sensitive=self._case_sensitive))
+
+    def _matched_char_distance(
+        self, matched_pairs: list[tuple[RecognizedText, RecognizedText]]
+    ) -> int:
+        return sum(
+            levenshtein_distance(
+                normalize_ocr_text(pred.text, case_sensitive=self._case_sensitive),
+                normalize_ocr_text(gt.text, case_sensitive=self._case_sensitive),
+            )
+            for pred, gt in matched_pairs
         )
 
     def _filter_ground_truths(

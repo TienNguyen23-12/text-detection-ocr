@@ -43,6 +43,15 @@ class InvertPreprocessor(BasePreprocessor):
         return ensure_uint8(255.0 - float_image)
 
 
+class IdentityPreprocessor(BasePreprocessor):
+    @property
+    def name(self) -> str:
+        return "identity"
+
+    def process(self, image: np.ndarray) -> np.ndarray:
+        return image.copy()
+
+
 class ShiftPreprocessor(BasePreprocessor):
     def __init__(self, shift_x: int) -> None:
         self._shift_x = shift_x
@@ -331,6 +340,25 @@ class CoreContractsAndPipelineTests(unittest.TestCase):
         self.assertEqual(result.detections[0].text, "VAL_100")
         self.assertEqual(int(result.artifacts[2].image[0, 0, 0]), 155)
         self.assertGreaterEqual(result.elapsed_ms, 0.0)
+
+    def test_pipeline_marks_preprocess_stages_that_leave_image_unchanged(
+        self,
+    ) -> None:
+        image = np.full((40, 40, 3), 100, dtype=np.uint8)
+        for skip_stages in ((), ("invert",)):
+            pipeline = TextDetectionOCRPipeline(
+                preprocessors=[InvertPreprocessor(), IdentityPreprocessor()],
+                detector=EmptyDetector(),
+                recognizer=StubRecognizer(),
+                ocr_skip_stages=skip_stages,
+            )
+            artifacts = {
+                artifact.stage_name: artifact
+                for artifact in pipeline.run(image).artifacts
+            }
+
+            self.assertEqual(artifacts["preprocess:invert"].metadata["unchanged"], 0)
+            self.assertEqual(artifacts["preprocess:identity"].metadata["unchanged"], 1)
 
     def test_pipeline_returns_empty_detections_when_none_found(self) -> None:
         image = np.zeros((40, 40, 3), dtype=np.uint8)

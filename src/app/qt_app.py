@@ -12,6 +12,7 @@ from src.app.worker import (
     PipelineWorker,
     build_default_feedback_workflow,
     extract_display_artifacts,
+    format_stage_caption,
     resolve_tesseract_cmd,
 )
 from src.core.image_utils import (
@@ -362,7 +363,8 @@ class MainWindow(_WindowBase):
 
         self.recognizer_combo = QComboBox()
         self.recognizer_combo.addItem("Tesseract OCR", "tesseract")
-        self.recognizer_combo.addItem("Character CNN", "character_cnn")
+        if self._factory.find_default_character_cnn_weights() is not None:
+            self.recognizer_combo.addItem("Character CNN", "character_cnn")
         self.recognizer_combo.currentIndexChanged.connect(
             self._on_pipeline_config_changed
         )
@@ -786,7 +788,7 @@ class MainWindow(_WindowBase):
         thumb_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
         stage_image = artifact.image.copy()
-        stage_name = artifact.stage_name
+        stage_name = format_stage_caption(artifact)
         thumb_btn.clicked.connect(
             lambda _checked=False, img=stage_image, name=stage_name: (
                 self._display_main_image(img, name)

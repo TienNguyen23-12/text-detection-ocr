@@ -21,7 +21,7 @@ from src.preprocessing.denoise import (
     GaussianDenoisePreprocessor,
     MedianDenoisePreprocessor,
 )
-from src.preprocessing.geometry import DeskewPreprocessor
+from src.preprocessing.geometry import DeskewPreprocessor, ResizeLongSidePreprocessor
 from src.preprocessing.presets import (
     DEFAULT_OCR_SKIP_STAGES,
     build_default_dip_preprocessors,
@@ -88,20 +88,49 @@ class DenoiseTests(unittest.TestCase):
 
 
 class ContrastTests(unittest.TestCase):
-    def test_clahe_skips_images_whose_dynamic_range_is_already_wide(self) -> None:
-        wide = np.full((64, 64), 40, dtype=np.uint8)
-        wide[:, 32:] = 230
-        narrow = np.full((64, 64), 90, dtype=np.uint8)
-        narrow[:, 32:] = 105
+    def test_clahe_skips_images_whose_local_text_contrast_is_already_wide(
+        self,
+    ) -> None:
+        crisp_text = np.full((64, 64), 230, dtype=np.uint8)
+        crisp_text[:, ::4] = 40
+        faint_text = np.full((64, 64), 105, dtype=np.uint8)
+        faint_text[:, ::4] = 90
         clahe = ClaheContrastPreprocessor(
-            clip_limit=2.0, tile_grid_size=(4, 4), skip_dynamic_range=100.0
+            clip_limit=2.0, tile_grid_size=(4, 4), skip_local_dynamic_range=85.0
         )
 
-        np.testing.assert_array_equal(clahe.process(wide), wide)
-        self.assertFalse(np.array_equal(clahe.process(narrow), narrow))
+        np.testing.assert_array_equal(clahe.process(crisp_text), crisp_text)
+        self.assertFalse(np.array_equal(clahe.process(faint_text), faint_text))
 
         with self.assertRaises(ValueError):
-            ClaheContrastPreprocessor(skip_dynamic_range=0.0)
+            ClaheContrastPreprocessor(skip_local_dynamic_range=0.0)
+
+    def test_clahe_runs_on_faint_text_beside_dark_background(self) -> None:
+        receipt_on_desk = np.full((64, 64), 20, dtype=np.uint8)
+        receipt_on_desk[:, 32:] = 235
+        receipt_on_desk[:, 32::4] = 215
+        clahe = ClaheContrastPreprocessor(
+            clip_limit=2.0, tile_grid_size=(4, 4), skip_local_dynamic_range=85.0
+        )
+
+        global_low, global_high = np.percentile(receipt_on_desk, (2.0, 98.0))
+        self.assertGreaterEqual(float(global_high - global_low), 85.0)
+        self.assertFalse(
+            np.array_equal(clahe.process(receipt_on_desk), receipt_on_desk)
+        )
+
+    def test_skipped_step_returns_color_image_without_round_trip_drift(
+        self,
+    ) -> None:
+        color = np.random.default_rng(7).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+        clahe = ClaheContrastPreprocessor(
+            clip_limit=2.0, tile_grid_size=(4, 4), skip_local_dynamic_range=1.0
+        )
+
+        output = clahe.process(color)
+
+        np.testing.assert_array_equal(output, color)
+        self.assertIsNot(output, color)
 
     def test_histogram_equalization_and_clahe_expand_low_contrast_dynamic_range(
         self,
@@ -147,6 +176,26 @@ class ContrastTests(unittest.TestCase):
         flat = np.full((16, 16), 128, dtype=np.uint8)
         flat_out = homomorphic.process(flat)
         np.testing.assert_array_equal(flat_out, flat)
+
+    def test_homomorphic_keeps_borders_free_of_ringing(self) -> None:
+        page = np.full((96, 160), 210, dtype=np.uint8)
+        page[40:56, 50:110] = 50
+
+        output = HomomorphicIlluminationPreprocessor(
+            gamma_low=0.5, gamma_high=1.5, cutoff=30.0
+        ).process(page)
+
+        corners = np.concatenate(
+            [
+                output[:8, :8].ravel(),
+                output[:8, -8:].ravel(),
+                output[-8:, :8].ravel(),
+                output[-8:, -8:].ravel(),
+            ]
+        ).astype(np.float32)
+        ink = float(output[44:52, 60:100].mean())
+        self.assertLess(float(corners.std()), 12.0)
+        self.assertGreater(float(corners.mean()) - ink, 80.0)
 
     def test_unsharp_mask_and_highboost_increase_edge_contrast(self) -> None:
         edge = np.full((32, 32), 80, dtype=np.uint8)
@@ -403,13 +452,43 @@ class GeometryTests(unittest.TestCase):
         np.testing.assert_array_equal(corrected, blank)
 
 
+class ResizeLongSideTests(unittest.TestCase):
+    def test_shrinks_oversized_image_keeping_aspect_ratio_and_reports_scale(
+        self,
+    ) -> None:
+        photo = np.full((2400, 1346, 3), 200, dtype=np.uint8)
+
+        resized, transform = ResizeLongSidePreprocessor(
+            max_long_side=1200
+        ).process_with_transform(photo)
+
+        self.assertEqual(resized.shape, (1200, 673, 3))
+        self.assertEqual(resized.dtype, np.uint8)
+        np.testing.assert_allclose(transform, np.diag([0.5, 0.5, 1.0]))
+
+    def test_leaves_image_within_limit_untouched(self) -> None:
+        image = np.arange(64 * 48, dtype=np.uint8).reshape((48, 64))
+
+        output, transform = ResizeLongSidePreprocessor(
+            max_long_side=64
+        ).process_with_transform(image)
+
+        np.testing.assert_array_equal(output, image)
+        self.assertIsNone(transform)
+        self.assertIsNot(output, image)
+
+    def test_rejects_non_positive_limit(self) -> None:
+        with self.assertRaises(ValueError):
+            ResizeLongSidePreprocessor(max_long_side=0)
+
+
 class DipPresetTests(unittest.TestCase):
     def test_default_dip_chain_orders_geometry_first_and_skip_stages_exist(
         self,
     ) -> None:
         names = [step.name for step in build_default_dip_preprocessors()]
 
-        self.assertEqual(names, ["deskew", "adaptive_restore", "clahe"])
+        self.assertEqual(names, ["resize", "deskew", "adaptive_restore", "clahe"])
         self.assertTrue(set(DEFAULT_OCR_SKIP_STAGES).issubset(names))
 
 

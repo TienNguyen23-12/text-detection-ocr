@@ -247,6 +247,9 @@ class BenchmarkRunner:
                     "word_accuracy",
                     "cer",
                     "wer",
+                    "end_to_end_cer",
+                    "mAP_75",
+                    "mAP_50_95",
                     "fps",
                 ]
             )
@@ -264,6 +267,9 @@ class BenchmarkRunner:
                         f"{m.word_accuracy:.6f}",
                         f"{m.character_error_rate:.6f}",
                         f"{m.word_error_rate:.6f}",
+                        f"{m.end_to_end_cer:.6f}",
+                        f"{m.map_at_75:.6f}",
+                        f"{m.map_50_95:.6f}",
                         f"{m.fps:.4f}",
                     ]
                 )
@@ -409,12 +415,17 @@ def main(argv: list[str] | None = None) -> int:
             test_ratio=float(dataset_cfg.get("test_ratio", 0.15)),
             seed=int(dataset_cfg.get("seed", 42)),
         )
-        test_samples = [item for item in assigned if item.split == "test"] or assigned
+        test_samples = [item for item in assigned if item.split == "test"]
     else:
         train_samples, val_samples, test_samples = loader.load_splits_from_config(
             config
         )
-        test_samples = test_samples or val_samples or train_samples
+
+    if not test_samples:
+        raise ValueError(
+            "Test split is empty; refusing to benchmark on train/val data. "
+            "Add data or adjust dataset split ratios."
+        )
 
     from src.app.worker import resolve_tesseract_cmd
 
@@ -439,7 +450,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"{res.config_name}: F1={res.metrics.f1_score:.4f}, "
             f"mAP={res.metrics.mean_average_precision:.4f}, "
+            f"mAP@[.5:.95]={res.metrics.map_50_95:.4f}, "
             f"CER={res.metrics.character_error_rate:.4f}, "
+            f"E2E-CER={res.metrics.end_to_end_cer:.4f}, "
             f"FPS={res.metrics.fps:.2f}"
         )
     return 0

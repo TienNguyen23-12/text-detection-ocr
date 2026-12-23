@@ -19,6 +19,16 @@ from src.core.models import (
 )
 
 
+def build_preprocess_artifact(
+    stage_name: str, previous: np.ndarray, current: np.ndarray
+) -> PipelineStageArtifact:
+    return PipelineStageArtifact(
+        stage_name=stage_name,
+        image=current.copy(),
+        metadata={"unchanged": int(np.array_equal(previous, current))},
+    )
+
+
 class TextDetectionOCRPipeline:
     def __init__(
         self,
@@ -90,13 +100,11 @@ class TextDetectionOCRPipeline:
         transform: np.ndarray | None = None
         skipped_any = False
         for step in self._preprocessors:
+            previous = current
             current, step_transform = step.process_with_transform(current)
             transform = compose_transforms(transform, step_transform)
             artifacts.append(
-                PipelineStageArtifact(
-                    stage_name=f"preprocess:{step.name}",
-                    image=current.copy(),
-                )
+                build_preprocess_artifact(f"preprocess:{step.name}", previous, current)
             )
             if step.name in self._ocr_skip_stages:
                 skipped_any = True
@@ -116,13 +124,11 @@ class TextDetectionOCRPipeline:
         current = image.copy()
         transform: np.ndarray | None = None
         for step in steps:
+            previous = current
             current, step_transform = step.process_with_transform(current)
             transform = compose_transforms(transform, step_transform)
             artifacts.append(
-                PipelineStageArtifact(
-                    stage_name=f"{prefix}:{step.name}",
-                    image=current.copy(),
-                )
+                build_preprocess_artifact(f"{prefix}:{step.name}", previous, current)
             )
         return current, transform
 
