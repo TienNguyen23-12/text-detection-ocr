@@ -1,6 +1,8 @@
 import csv
+import importlib.util
 import tempfile
 import unittest
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,13 +19,18 @@ from src.evaluation.benchmark import (
 from src.evaluation.benchmark import (
     main as benchmark_main,
 )
-from src.evaluation.dataset import DatasetSample, TextAnnotation
+from src.evaluation.dataset import (
+    DatasetSample,
+    TextAnnotation,
+    annotations_to_ground_truths,
+)
 from src.evaluation.metrics import (
     OCREvaluator,
     compute_box_iou,
     compute_cer,
     compute_wer,
     levenshtein_distance,
+    merge_into_text_lines,
 )
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing.presets import (
@@ -31,6 +38,8 @@ from src.preprocessing.presets import (
     build_default_dip_preprocessors,
 )
 from tests.test_core import ShiftPreprocessor
+
+HAS_TORCH = importlib.util.find_spec("torch") is not None
 
 
 class _StubDetector(BaseTextDetector):
@@ -195,7 +204,89 @@ class OCREvaluatorTests(unittest.TestCase):
         self.assertAlmostEqual(metrics.map_at_75, 0.0, places=5)
         self.assertAlmostEqual(metrics.map_50_95, 0.4, places=5)
 
-    def test_benchmark_main_splits_dataset_dir_with_project_configs(self) -> None:
+    def _map_of_single_box_images(
+        self, scored_hits: list[tuple[float, bool]]
+    ) -> tuple[float, float, float]:
+        gt_box = BoundingBox(x_min=0, y_min=0, x_max=50, y_max=20)
+        gt = [[RecognizedText(box=gt_box, text="A", confidence=1.0)]] * len(scored_hits)
+        pred = []
+        for confidence, is_hit in scored_hits:
+            y_min = 0 if is_hit else 60
+            box = BoundingBox(
+                x_min=0, y_min=y_min, x_max=50, y_max=y_min + 20, confidence=confidence
+            )
+            pred.append([RecognizedText(box=box, text="A", confidence=confidence)])
+        metrics = OCREvaluator().evaluate(pred, gt, [])
+        return metrics.mean_average_precision, metrics.map_at_75, metrics.map_50_95
+
+    def test_map_ignores_image_order_when_confidences_tie(self) -> None:
+        images = [(1.0, True), (1.0, False), (1.0, True)]
+
+        for order in permutations(images):
+            with self.subTest(order=order):
+                for value in self._map_of_single_box_images(list(order)):
+                    self.assertAlmostEqual(value, 4 / 9)
+
+    def test_map_without_ties_scores_every_box_separately(self) -> None:
+        images = [(0.9, True), (0.8, False), (0.7, True)]
+
+        for value in self._map_of_single_box_images(images):
+            self.assertAlmostEqual(value, 5 / 9)
+
+    def test_prediction_on_illegible_region_is_not_a_false_positive(self) -> None:
+        legible = BoundingBox(x_min=0, y_min=0, x_max=50, y_max=20, confidence=0.9)
+        illegible = BoundingBox(x_min=100, y_min=0, x_max=150, y_max=20, confidence=0.8)
+        gt = [
+            [
+                RecognizedText(box=legible, text="HELLO", confidence=1.0),
+                RecognizedText(box=illegible, text="###", confidence=1.0),
+            ]
+        ]
+        pred = [
+            [
+                RecognizedText(box=legible, text="HELLO", confidence=0.9),
+                RecognizedText(box=illegible, text="SMUDGE", confidence=0.8),
+            ]
+        ]
+
+        ignoring = OCREvaluator().evaluate(pred, gt, [10.0])
+        strict = OCREvaluator(ignore_illegible=False).evaluate(pred, gt, [10.0])
+
+        self.assertAlmostEqual(ignoring.precision, 1.0)
+        self.assertAlmostEqual(ignoring.recall, 1.0)
+        self.assertAlmostEqual(ignoring.map_50_95, 1.0)
+        self.assertAlmostEqual(ignoring.end_to_end_cer, 0.0)
+        self.assertGreater(strict.end_to_end_cer, 0.0)
+
+    def test_box_without_transcription_counts_for_detection_only(self) -> None:
+        with_text = BoundingBox(x_min=0, y_min=0, x_max=50, y_max=20, confidence=0.9)
+        without_text = BoundingBox(
+            x_min=100, y_min=0, x_max=150, y_max=20, confidence=0.8
+        )
+        gt = [
+            [
+                RecognizedText(box=with_text, text="HELLO", confidence=1.0),
+                RecognizedText(box=without_text, text="", confidence=1.0),
+            ]
+        ]
+        pred = [
+            [
+                RecognizedText(box=with_text, text="HELLO", confidence=0.9),
+                RecognizedText(box=without_text, text="WORLD", confidence=0.8),
+            ]
+        ]
+
+        metrics = OCREvaluator().evaluate(pred, gt, [10.0])
+
+        self.assertAlmostEqual(metrics.precision, 1.0)
+        self.assertAlmostEqual(metrics.recall, 1.0)
+        self.assertAlmostEqual(metrics.word_accuracy, 1.0)
+        self.assertAlmostEqual(metrics.character_error_rate, 0.0)
+        self.assertAlmostEqual(metrics.end_to_end_cer, 0.0)
+
+    def _run_benchmark_main_on_ten_images(
+        self, extra_args: list[str]
+    ) -> list[DatasetSample]:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             (root / "images").mkdir()
@@ -216,12 +307,29 @@ class OCREvaluatorTests(unittest.TestCase):
                     return_value=[],
                 ) as run_suite,
             ):
-                exit_code = benchmark_main(["--dataset-dir", str(root)])
+                exit_code = benchmark_main(["--dataset-dir", str(root), *extra_args])
 
-        evaluated = run_suite.call_args.kwargs["samples"]
         self.assertEqual(exit_code, 0)
+        return run_suite.call_args.kwargs["samples"]
+
+    def test_benchmark_main_splits_dataset_dir_with_project_configs(self) -> None:
+        evaluated = self._run_benchmark_main_on_ten_images([])
+
         self.assertEqual(len(evaluated), 2)
         self.assertEqual({sample.split for sample in evaluated}, {"test"})
+
+    def test_benchmark_main_scores_every_image_of_a_held_out_folder(self) -> None:
+        evaluated = self._run_benchmark_main_on_ten_images(["--full-test-set"])
+
+        self.assertEqual(
+            {sample.image_path.name for sample in evaluated},
+            {f"img_{index}.png" for index in range(10)},
+        )
+        self.assertEqual({sample.split for sample in evaluated}, {"test"})
+
+    def test_benchmark_main_rejects_full_test_set_without_dataset_dir(self) -> None:
+        with self.assertRaises(ValueError):
+            benchmark_main(["--full-test-set"])
 
     def test_benchmark_main_refuses_empty_test_split(self) -> None:
         with (
@@ -240,7 +348,97 @@ class OCREvaluatorTests(unittest.TestCase):
             evaluator.evaluate([], [[]], [])
 
 
+class TextLineMergingTests(unittest.TestCase):
+    def _item(self, text: str, x_min: int, y_min: int, width: int) -> RecognizedText:
+        box = BoundingBox(
+            x_min=x_min, y_min=y_min, x_max=x_min + width, y_max=y_min + 20
+        )
+        return RecognizedText(box=box, text=text, confidence=0.5)
+
+    def test_neighbouring_words_become_one_line_in_reading_order(self) -> None:
+        merged = merge_into_text_lines(
+            [self._item("WORLD", 60, 2, 50), self._item("HELLO", 0, 0, 50)]
+        )
+
+        self.assertEqual([item.text for item in merged], ["HELLO WORLD"])
+        self.assertEqual(merged[0].box.as_xyxy(), (0, 0, 110, 22))
+
+    def test_separate_columns_and_rows_stay_apart(self) -> None:
+        items = [
+            self._item("LEFT", 0, 0, 50),
+            self._item("RIGHT", 71, 0, 50),
+            self._item("BELOW", 0, 22, 50),
+        ]
+
+        merged = merge_into_text_lines(items)
+
+        self.assertCountEqual(
+            [item.text for item in merged], ["LEFT", "RIGHT", "BELOW"]
+        )
+
+    def test_illegible_words_merge_only_with_each_other(self) -> None:
+        merged = merge_into_text_lines(
+            [
+                self._item("NAME", 0, 0, 50),
+                self._item("###", 55, 0, 50),
+                self._item("###", 110, 0, 50),
+            ]
+        )
+
+        self.assertEqual([item.text for item in merged], ["NAME", "###"])
+        self.assertEqual(merged[1].box.as_xyxy(), (55, 0, 160, 20))
+
+    def test_annotations_marked_illegible_become_ignored_regions(self) -> None:
+        box = BoundingBox(x_min=0, y_min=0, x_max=50, y_max=20)
+        items = annotations_to_ground_truths(
+            [
+                TextAnnotation(box=box, transcription="OK", legible=True),
+                TextAnnotation(box=box, transcription="", legible=True),
+                TextAnnotation(box=box, transcription="", legible=False),
+            ]
+        )
+
+        self.assertEqual([item.text for item in items], ["OK", "", "###"])
+
+
 class BenchmarkRunnerTests(unittest.TestCase):
+    def test_line_detection_is_scored_against_word_level_annotations(self) -> None:
+        words = [
+            TextAnnotation(
+                box=BoundingBox(x_min=x_min, y_min=20, x_max=x_min + 50, y_max=45),
+                transcription=text,
+                legible=text != "###",
+            )
+            for text, x_min in (("HCM", 10), ("UTE", 70), ("###", 170))
+        ]
+        line_box = BoundingBox(x_min=10, y_min=20, x_max=120, y_max=45, confidence=0.9)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pipeline = TextDetectionOCRPipeline(
+                preprocessors=[],
+                detector=_StubDetector("line_det", [line_box, words[2].box]),
+                recognizer=_StubRecognizer({0: ("HCM UTE", 0.9), 1: ("X", 0.2)}),
+            )
+            result = BenchmarkRunner().evaluate_pipeline(
+                "line", pipeline, [_make_sample(Path(tmp_dir), "words", words)]
+            )
+
+        self.assertAlmostEqual(result.metrics.f1_score, 1.0)
+        self.assertAlmostEqual(result.metrics.end_to_end_cer, 0.0)
+        self.assertEqual(result.sample_records[0].ground_truth_count, 1)
+
+    def test_east_benchmark_runs_at_document_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model_path = Path(tmp_dir) / "east.pb"
+            model_path.write_bytes(b"stub")
+            with patch("src.detection.east_pretrained.cv2.dnn.readNet"):
+                pipelines = build_default_benchmark_pipelines(
+                    east_model_path=model_path
+                )
+
+        detector = pipelines["4_dip_east_pretrained"]._detector
+        self.assertGreaterEqual(detector._input_width, 960)
+        self.assertEqual(detector._input_width, detector._input_height)
+
     def test_benchmark_runner_exports_comparison_csv_and_case_visuals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
@@ -301,6 +499,15 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("1_classical_baseline", pipelines)
         self.assertIn("2_dip_classical", pipelines)
         self.assertEqual(len(pipelines), 2)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
+    def test_benchmark_pipelines_report_missing_cnn_weights(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            build_default_benchmark_pipelines(cnn_weights_path=Path("missing.pth"))
+
+    def test_benchmark_pipelines_report_missing_east_model(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            build_default_benchmark_pipelines(east_model_path=Path("missing.pb"))
 
     def test_classical_detector_comparison_varies_only_the_detector(self) -> None:
         pipelines = build_classical_detector_pipelines()

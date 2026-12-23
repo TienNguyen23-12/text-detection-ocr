@@ -79,6 +79,86 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         blank = np.full((120, 240, 3), 255, dtype=np.uint8)
         self.assertEqual(ClassicalMorphologyTextDetector().detect(blank), [])
 
+    def test_default_and_proposal_detectors_keep_long_text_lines(self) -> None:
+        canvas = np.full((120, 1190, 3), 245, dtype=np.uint8)
+        cv2.putText(
+            canvas,
+            "PLEASE RETURN ONE SIGNED COPY OF THIS LETTER TO THE OFFICE BY NEXT WEEK",
+            (20, 60),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (20, 20, 20),
+            1,
+        )
+        detectors = {
+            "default": ClassicalMorphologyTextDetector(),
+            "proposal": build_text_proposal_detector(min_letter_height=0),
+        }
+        for label, detector in detectors.items():
+            with self.subTest(detector=label):
+                widest = max(
+                    (box.width / box.height for box in detector.detect(canvas)),
+                    default=0.0,
+                )
+                self.assertGreater(widest, 42.0)
+
+    def test_proposal_detector_keeps_only_the_line_attached_to_a_paper_edge(
+        self,
+    ) -> None:
+        canvas = np.full((640, 480, 3), 245, dtype=np.uint8)
+        cv2.line(canvas, (60, 30), (120, 600), (40, 40, 40), 3)
+        cv2.putText(
+            canvas,
+            "Cashier Nguyen",
+            (75, 150),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (20, 20, 20),
+            2,
+        )
+
+        boxes = build_text_proposal_detector().detect(canvas)
+
+        self.assertEqual(len(boxes), 1)
+        self.assertLess(boxes[0].height, 40)
+        self.assertTrue(boxes[0].y_min < 145 < boxes[0].y_max)
+
+    def test_proposal_detector_separates_lines_joined_by_thin_strokes(self) -> None:
+        canvas = np.full((400, 520, 3), 245, dtype=np.uint8)
+        lines = (
+            "PLEASE RETURN ONE SIGNED COPY OF THIS FORM",
+            "TODAY",
+            "PLEASE KEEP THE OTHER COPY FOR YOUR FILES",
+            "THANKS",
+        )
+        baselines = [60 + index * 24 for index in range(len(lines))]
+        for text, baseline in zip(lines, baselines, strict=True):
+            cv2.putText(
+                canvas,
+                text,
+                (20, baseline),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (20, 20, 20),
+                1,
+            )
+        for baseline in baselines[:-1]:
+            for stroke_x in (34, 60):
+                cv2.line(
+                    canvas,
+                    (stroke_x, baseline - 2),
+                    (stroke_x + 1, baseline + 14),
+                    (20, 20, 20),
+                    1,
+                )
+
+        boxes = build_text_proposal_detector(min_letter_height=0).detect(canvas)
+        lines_per_box = [
+            sum(box.y_min < baseline - 5 < box.y_max for baseline in baselines)
+            for box in boxes
+        ]
+        self.assertEqual(lines_per_box, [1, 1, 1, 1])
+
     def test_morph_gradient_and_isodata_variants_find_text_lines(self) -> None:
         scene = self._build_text_scene()
         variants = (
@@ -729,6 +809,29 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
         self.assertLessEqual(box.x_max, 640)
         self.assertLessEqual(box.y_max, 640)
 
+    def test_east_detector_changes_input_size_and_keeps_loaded_network(self) -> None:
+        fake_net = _FakeEastNet(
+            scores=np.zeros((1, 1, 8, 8), dtype=np.float32),
+            geometry=np.zeros((1, 5, 8, 8), dtype=np.float32),
+        )
+        detector = OpenCVEastTextDetector(
+            model_path="unused.pb",
+            input_width=1280,
+            input_height=1280,
+            confidence_threshold=0.6,
+            nms_threshold=0.3,
+            net=fake_net,
+        )
+        smaller = detector.with_input_size(320)
+        image = np.zeros((64, 64, 3), dtype=np.uint8)
+
+        smaller.detect(image)
+        self.assertEqual(fake_net.last_blob_shape, (1, 3, 320, 320))
+        detector.detect(image)
+        self.assertEqual(fake_net.last_blob_shape, (1, 3, 1280, 1280))
+        self.assertEqual(smaller._confidence_threshold, 0.6)
+        self.assertEqual(smaller._nms_threshold, 0.3)
+
     def test_east_detector_validates_dimensions_and_missing_model(self) -> None:
         with self.assertRaises(ValueError):
             OpenCVEastTextDetector(
@@ -1020,6 +1123,8 @@ class DeepCNNModelTests(unittest.TestCase):
     ) -> None:
         with self.assertRaises(FileNotFoundError):
             HybridCNNTextDetector(weights_path="missing_weights.pth")
+        with self.assertRaises(FileNotFoundError):
+            HybridCNNTextDetector()
 
         with patch("pathlib.Path.is_file", return_value=True):
             net = TextRegionCNN(input_size=(32, 64))

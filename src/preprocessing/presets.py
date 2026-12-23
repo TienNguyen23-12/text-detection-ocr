@@ -11,7 +11,7 @@ DEFAULT_OCR_SKIP_STAGES: tuple[str, ...] = ("adaptive_restore", "clahe")
 
 def build_default_dip_preprocessors() -> list[BasePreprocessor]:
     return [
-        ResizeLongSidePreprocessor(max_long_side=1200),
+        ResizeLongSidePreprocessor(max_long_side=1200, min_long_side=640),
         DeskewPreprocessor(min_angle_deg=0.5, max_angle_deg=45.0),
         FlatFieldPreprocessor(min_unevenness=0.5),
         AdaptiveBlurSharpnessPreprocessor(

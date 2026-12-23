@@ -1,10 +1,14 @@
 import importlib.util
+import json
 import os
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -20,11 +24,13 @@ from src.app.qt_app import (
     ndarray_to_qimage,
 )
 from src.app.worker import (
+    EAST_LIVE_INPUT_SIZE,
     FeedbackSyncWorker,
     PipelineFactory,
     PipelineWorker,
     SafeRecognizerWrapper,
     TopKDetectorWrapper,
+    build_default_feedback_workflow,
     extract_display_artifacts,
     format_stage_caption,
     resize_frame_for_stream,
@@ -35,6 +41,10 @@ from src.core.models import (
     PipelineResult,
     PipelineStageArtifact,
     RecognizedText,
+)
+from src.evaluation.benchmark import (
+    EAST_INPUT_SIZE,
+    build_default_benchmark_pipelines,
 )
 from src.pipeline.feedback_sync import (
     CommandResult,
@@ -76,6 +86,18 @@ class MockEastNet:
         scores = np.zeros((1, 1, 8, 8), dtype=np.float32)
         geometry = np.zeros((1, 5, 8, 8), dtype=np.float32)
         return scores, geometry
+
+
+class SwitchableOcrBackend:
+    Output = SimpleNamespace(DICT="dict")
+
+    def __init__(self, failure: str = "") -> None:
+        self.failure = failure
+
+    def image_to_data(self, *_args: Any, **_kwargs: Any) -> dict[str, list[str]]:
+        if self.failure:
+            raise RuntimeError(self.failure)
+        return {"text": ["HCMUTE"], "conf": ["95"]}
 
 
 class ManyBoxDetector(BaseTextDetector):
@@ -139,7 +161,112 @@ class FakeSyncRunner:
         return CommandResult(returncode=0, stdout="ok", stderr="")
 
 
+def save_text_accepting_cnn_weights(weights_path: Path) -> None:
+    import torch
+
+    from src.detection import TextRegionCNN
+
+    model = TextRegionCNN()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+        model.classifier[3].bias[1] = 5.0
+    torch.save(model.state_dict(), weights_path)
+
+
 class PipelineFactoryAndHelperTests(unittest.TestCase):
+    def _assert_same_configuration(
+        self,
+        demo: TextDetectionOCRPipeline,
+        benchmark: TextDetectionOCRPipeline,
+    ) -> None:
+        self.assertEqual(
+            [step.name for step in demo._preprocessors],
+            [step.name for step in benchmark._preprocessors],
+        )
+        self.assertEqual(demo._ocr_skip_stages, benchmark._ocr_skip_stages)
+        self.assertEqual(
+            (demo._roi_padding_px, demo._roi_padding_x, demo._roi_padding_y),
+            (
+                benchmark._roi_padding_px,
+                benchmark._roi_padding_x,
+                benchmark._roi_padding_y,
+            ),
+        )
+        self.assertIs(type(demo._detector), type(benchmark._detector))
+
+    def test_classical_and_east_presets_match_benchmark_configurations(self) -> None:
+        factory = PipelineFactory()
+        with tempfile.TemporaryDirectory() as tmp:
+            east_path = Path(tmp) / "east.pb"
+            east_path.touch()
+            with patch("cv2.dnn.readNet", return_value=MockEastNet()):
+                benchmark = build_default_benchmark_pipelines(east_model_path=east_path)
+                demo = {
+                    key: factory.build_pipeline(key, east_model_path=east_path)
+                    for key in ("baseline_classical", "dip_classical")
+                }
+                demo_east = factory.build_pipeline(
+                    "dip_opencv_east", east_model_path=east_path
+                )
+
+        for demo_key, benchmark_key in (
+            ("baseline_classical", "1_classical_baseline"),
+            ("dip_classical", "2_dip_classical"),
+        ):
+            with self.subTest(preset=demo_key):
+                self._assert_same_configuration(
+                    demo[demo_key], benchmark[benchmark_key]
+                )
+                self.assertEqual(
+                    vars(demo[demo_key]._detector),
+                    vars(benchmark[benchmark_key]._detector),
+                )
+
+        with self.subTest(preset="dip_opencv_east"):
+            benchmark_east = benchmark["4_dip_east_pretrained"]
+            self._assert_same_configuration(demo_east, benchmark_east)
+            for field in (
+                "_input_width",
+                "_input_height",
+                "_confidence_threshold",
+                "_nms_threshold",
+            ):
+                self.assertEqual(
+                    getattr(demo_east._detector, field),
+                    getattr(benchmark_east._detector, field),
+                )
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
+    def test_deep_cnn_preset_matches_benchmark_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            weights_path = Path(tmp) / "best_text_cnn.pth"
+            save_text_accepting_cnn_weights(weights_path)
+            demo = PipelineFactory().build_pipeline(
+                "dip_deep_cnn", cnn_weights_path=weights_path
+            )
+            benchmark = build_default_benchmark_pipelines(
+                cnn_weights_path=weights_path
+            )["3_dip_hybrid_cnn"]
+
+        self._assert_same_configuration(demo, benchmark)
+        self.assertEqual(
+            demo._detector._confidence_threshold,
+            benchmark._detector._confidence_threshold,
+        )
+        self.assertEqual(
+            vars(demo._detector._proposal_detector),
+            vars(benchmark._detector._proposal_detector),
+        )
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
+    def test_deep_cnn_preset_requires_trained_weights(self) -> None:
+        with (
+            patch.object(PipelineFactory, "DEFAULT_CNN_WEIGHTS", ()),
+            self.assertRaises(FileNotFoundError),
+        ):
+            PipelineFactory().build_pipeline("dip_deep_cnn")
+
     def test_load_image_bgr_supports_unicode_path_and_max_side(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             unicode_path = Path(tmp) / "hóa_đơn_mẫu.jpg"
@@ -204,9 +331,12 @@ class PipelineFactoryAndHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             weights_path = Path(tmp_dir) / "best_character_cnn.pth"
             torch.save(CharacterCNNNet().state_dict(), weights_path)
+            detector_weights_path = Path(tmp_dir) / "best_text_cnn.pth"
+            save_text_accepting_cnn_weights(detector_weights_path)
 
             class WeightedFactory(PipelineFactory):
                 DEFAULT_CHARACTER_CNN_WEIGHTS = (weights_path,)
+                DEFAULT_CNN_WEIGHTS = (detector_weights_path,)
 
             pipeline = WeightedFactory().build_pipeline(
                 "dip_deep_cnn",
@@ -300,6 +430,14 @@ class PyQt6AppTests(unittest.TestCase):
         from PyQt6.QtWidgets import QApplication
 
         cls._app = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        default_workflow = patch(
+            "src.app.qt_app.build_default_feedback_workflow",
+            side_effect=RuntimeError("disabled in tests"),
+        )
+        default_workflow.start()
+        self.addCleanup(default_workflow.stop)
 
     def _build_document_image(self) -> np.ndarray:
         canvas = np.full((81, 183, 3), 240, dtype=np.uint8)
@@ -449,8 +587,242 @@ class PyQt6AppTests(unittest.TestCase):
             self.assertEqual(len(gt_files), 1)
             self.assertIn("HCMUTE OCR", gt_files[0].read_text(encoding="utf-8"))
 
-            window.close()
+            with self._answer_upload_question("Yes") as question:
+                window.close()
+            question.assert_called_once()
             self.assertGreaterEqual(len(runner.commands), 1)
+
+    def _answer_upload_question(self, answer: str) -> Any:
+        from PyQt6.QtWidgets import QMessageBox
+
+        return patch(
+            "src.app.qt_app.QMessageBox.question",
+            return_value=getattr(QMessageBox.StandardButton, answer),
+        )
+
+    def _build_shipped_workflow(
+        self,
+        root: Path,
+        runner: FakeSyncRunner,
+        **overrides: Any,
+    ) -> FeedbackRetrainWorkflow:
+        kernel_dir = root / "kernel"
+        kernel_dir.mkdir()
+        (kernel_dir / "kernel-metadata.json").write_text(
+            json.dumps({"dataset_sources": []}), encoding="utf-8"
+        )
+        config = replace(
+            build_default_feedback_workflow().config,
+            dataset_dir=root / "feedback",
+            kernel_dir=kernel_dir,
+            **overrides,
+        )
+        return FeedbackRetrainWorkflow(
+            config=config,
+            kaggle_client=KaggleSyncClient(config=config, runner=runner),
+        )
+
+    def _build_verified_result(self) -> PipelineResult:
+        image = self._build_document_image()
+        return PipelineResult(
+            source_image=image,
+            preprocessed_image=image,
+            detections=[
+                RecognizedText(
+                    box=BoundingBox(x_min=8, y_min=10, x_max=150, y_max=60),
+                    text="HCMUTE OCR",
+                    confidence=0.9,
+                )
+            ],
+            artifacts=[],
+            elapsed_ms=1.0,
+        )
+
+    def test_closing_window_uploads_pending_samples_only_after_approval(self) -> None:
+        for answer, expected in (
+            ("No", []),
+            ("Yes", [["datasets", "create"], ["kernels", "push"]]),
+        ):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as tmp:
+                runner = FakeSyncRunner()
+                workflow = self._build_shipped_workflow(Path(tmp), runner)
+                workflow.save_and_process(self._build_verified_result())
+                window = MainWindow(feedback_workflow=workflow)
+                with self._answer_upload_question(answer) as question:
+                    window.close()
+
+                question.assert_called_once()
+                prompt = question.call_args.args[2]
+                self.assertIn(workflow.config.dataset_slug, prompt)
+                self.assertIn("huấn luyện", prompt)
+                self.assertEqual([item[1:3] for item in runner.commands], expected)
+                pending = workflow.store.get_sync_state()["pending_samples"]
+                self.assertEqual(pending, 0 if expected else 1)
+
+    def test_closing_window_stays_silent_when_auto_push_is_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = FakeSyncRunner()
+            workflow = self._build_shipped_workflow(
+                Path(tmp), runner, auto_push_dataset=False
+            )
+            workflow.save_and_process(self._build_verified_result())
+            window = MainWindow(feedback_workflow=workflow)
+            with self._answer_upload_question("Yes") as question:
+                window.close()
+
+            question.assert_not_called()
+            self.assertEqual(runner.commands, [])
+
+    def test_full_feedback_batch_uploads_only_after_approval(self) -> None:
+        for answer, uploads in (("No", False), ("Yes", True)):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as tmp:
+                runner = FakeSyncRunner()
+                workflow = self._build_shipped_workflow(
+                    Path(tmp), runner, batch_sync_threshold=2
+                )
+                window = MainWindow(feedback_workflow=workflow)
+                window._on_result_ready(self._build_verified_result(), 1.0)
+                with self._answer_upload_question(answer) as question:
+                    window._save_feedback_sample()
+                    self.assertTrue(window._feedback_worker.wait(5000))
+                    self._app.processEvents()
+                    question.assert_not_called()
+                    self.assertEqual(runner.commands, [])
+
+                    window._save_feedback_sample()
+                    self.assertTrue(window._feedback_worker.wait(5000))
+                    self._app.processEvents()
+                    question.assert_called_once()
+
+                self.assertEqual(bool(runner.commands), uploads)
+                self.assertEqual(workflow.store.count_samples(), 2)
+                with self._answer_upload_question("No"):
+                    window.close()
+
+    def test_stream_draws_boxes_on_tilted_text_in_source_frame(self) -> None:
+        width, height = 640, 480
+        upright = np.full((height, width, 3), 240, dtype=np.uint8)
+        for index, text in enumerate(("HCMUTE IMAGE LAB", "TEXT DETECTION")):
+            cv2.putText(
+                upright,
+                text,
+                (110, 160 + 140 * index),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.0,
+                (20, 20, 20),
+                2,
+            )
+        rotation = cv2.getRotationMatrix2D((width / 2, height / 2), 8.0, 1.0)
+        tilted = cv2.warpAffine(
+            upright, rotation, (width, height), borderMode=cv2.BORDER_REPLICATE
+        )
+        drawn: list[RecognizedText] = []
+
+        def record_overlay(
+            image: np.ndarray, detections: list[RecognizedText]
+        ) -> np.ndarray:
+            drawn[:] = detections
+            return image
+
+        class TiltedVideoCapture:
+            def __init__(self, _source: object) -> None:
+                self._deadline = monotonic() + 10.0
+
+            def isOpened(self) -> bool:
+                return True
+
+            def read(self) -> tuple[bool, np.ndarray | None]:
+                sleep(0.01)
+                if drawn or monotonic() > self._deadline:
+                    return False, None
+                return True, tilted.copy()
+
+            def release(self) -> None:
+                return None
+
+        pipeline = PipelineFactory().build_pipeline(
+            "dip_classical", ocr_backend=SwitchableOcrBackend()
+        )
+        worker = PipelineWorker(pipeline=pipeline, ocr_interval_s=0.05)
+        with (
+            patch("src.app.worker.cv2.VideoCapture", TiltedVideoCapture),
+            patch("src.app.worker.draw_ocr_overlay", record_overlay),
+        ):
+            worker.set_stream_source(0)
+            worker.start()
+            self.assertTrue(worker.wait(15000))
+
+        self.assertEqual(len(drawn), 2)
+        ink = cv2.cvtColor(tilted, cv2.COLOR_BGR2GRAY) < 128
+        covered = np.zeros_like(ink)
+        for item in drawn:
+            box = item.box
+            covered[box.y_min : box.y_max, box.x_min : box.x_max] = True
+        self.assertGreater(float(ink[covered].sum()) / float(ink.sum()), 0.97)
+
+    def test_live_stream_uses_smaller_east_input_than_still_images(self) -> None:
+        pipeline = PipelineFactory().build_pipeline(
+            "dip_opencv_east", east_net=MockEastNet()
+        )
+        worker = PipelineWorker(pipeline=pipeline)
+        live_detector = worker._build_stream_pipeline(pipeline)._detector._detector
+
+        self.assertEqual(pipeline._detector._input_width, EAST_INPUT_SIZE)
+        self.assertEqual(live_detector._input_width, EAST_LIVE_INPUT_SIZE)
+        self.assertEqual(live_detector._input_height, EAST_LIVE_INPUT_SIZE)
+        self.assertLess(EAST_LIVE_INPUT_SIZE, EAST_INPUT_SIZE)
+        self.assertIs(live_detector._net, pipeline._detector._net)
+
+    def test_ocr_failure_is_shown_until_recognition_works_again(self) -> None:
+        backend = SwitchableOcrBackend(failure="tesseract is not installed")
+        pipeline = PipelineFactory().build_pipeline(
+            "baseline_classical", ocr_backend=backend
+        )
+        window = MainWindow()
+        self.assertTrue(window.ocr_error_label.isHidden())
+        with patch.object(window, "_try_build_active_pipeline", return_value=pipeline):
+            window.run_on_image(self._build_document_image())
+            self._process_events_until_idle(window)
+            self.assertFalse(window.ocr_error_label.isHidden())
+            self.assertIn("tesseract is not installed", window.ocr_error_label.text())
+
+            backend.failure = ""
+            window.run_on_image(self._build_document_image())
+            self._process_events_until_idle(window)
+            self.assertTrue(window.ocr_error_label.isHidden())
+        window.close()
+
+    def test_stream_reports_ocr_failure(self) -> None:
+        frame = self._build_document_image()
+        messages: list[str] = []
+
+        class ShortVideoCapture:
+            def __init__(self, _source: object) -> None:
+                self._deadline = monotonic() + 1.5
+
+            def isOpened(self) -> bool:
+                return True
+
+            def read(self) -> tuple[bool, np.ndarray | None]:
+                sleep(0.01)
+                return monotonic() < self._deadline, frame.copy()
+
+            def release(self) -> None:
+                return None
+
+        pipeline = PipelineFactory().build_pipeline(
+            "baseline_classical",
+            ocr_backend=SwitchableOcrBackend(failure="tesseract is not installed"),
+        )
+        worker = PipelineWorker(pipeline=pipeline, ocr_interval_s=0.05)
+        worker.recognition_error_changed.connect(messages.append)
+        with patch("src.app.worker.cv2.VideoCapture", ShortVideoCapture):
+            worker.set_stream_source(0)
+            worker.start()
+            self.assertTrue(worker.wait(10000))
+            self._app.processEvents()
+
+        self.assertIn("tesseract is not installed", messages)
 
     def test_weights_ready_hot_reloads_detector_weights(self) -> None:
         detector = ReloadableStubDetector()

@@ -14,8 +14,16 @@ from src.detection import (
     OpenCVEastTextDetector,
     build_text_proposal_detector,
 )
-from src.evaluation.dataset import DatasetSample, ICDAR2015DatasetLoader
-from src.evaluation.metrics import OCREvaluator
+from src.evaluation.dataset import (
+    DatasetSample,
+    ICDAR2015DatasetLoader,
+    annotations_to_ground_truths,
+)
+from src.evaluation.metrics import (
+    OCREvaluator,
+    is_illegible,
+    merge_into_text_lines,
+)
 from src.pipeline.config_loader import load_merged_config
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.preprocessing.presets import (
@@ -23,6 +31,14 @@ from src.preprocessing.presets import (
     build_default_dip_preprocessors,
 )
 from src.recognition import TesseractTextRecognizer, resolve_ocr_language
+
+EAST_INPUT_SIZE = 1280
+FULL_TEST_SET_SPLIT = {
+    "split_mode": "direct",
+    "train_ratio": 0.0,
+    "val_ratio": 0.0,
+    "test_ratio": 1.0,
+}
 
 
 @dataclass(frozen=True)
@@ -81,7 +97,7 @@ def build_default_benchmark_pipelines(
         ),
     }
 
-    if cnn_weights_path is not None and Path(cnn_weights_path).is_file():
+    if cnn_weights_path is not None:
         from src.detection import HybridCNNTextDetector
 
         proposal_detector = build_text_proposal_detector()
@@ -99,10 +115,14 @@ def build_default_benchmark_pipelines(
             ocr_skip_stages=DEFAULT_OCR_SKIP_STAGES,
         )
 
-    if east_model_path is not None and Path(east_model_path).is_file():
+    if east_model_path is not None:
         pipelines["4_dip_east_pretrained"] = TextDetectionOCRPipeline(
             preprocessors=build_default_dip_preprocessors(),
-            detector=OpenCVEastTextDetector(model_path=east_model_path),
+            detector=OpenCVEastTextDetector(
+                model_path=east_model_path,
+                input_width=EAST_INPUT_SIZE,
+                input_height=EAST_INPUT_SIZE,
+            ),
             recognizer=recognizer,
             roi_preprocessors=roi_enhancers,
             roi_padding_x=6,
@@ -157,7 +177,6 @@ class BenchmarkRunner:
             if evaluator is not None
             else OCREvaluator(iou_threshold=0.5, ignore_illegible=ignore_illegible)
         )
-        self._ignore_illegible = ignore_illegible
 
     def evaluate_pipeline(
         self,
@@ -181,12 +200,16 @@ class BenchmarkRunner:
                 raise FileNotFoundError(
                     f"Unable to read benchmark image: {sample.image_path}"
                 )
-            gt_items = self._sample_to_ground_truths(sample)
+            gt_items = merge_into_text_lines(
+                annotations_to_ground_truths(sample.annotations)
+            )
             result = pipeline.run(image)
-            detections = map_detections_to_source_frame(
-                result.detections,
-                result.source_to_preprocessed,
-                (image.shape[1], image.shape[0]),
+            detections = merge_into_text_lines(
+                map_detections_to_source_frame(
+                    result.detections,
+                    result.source_to_preprocessed,
+                    (image.shape[1], image.shape[0]),
+                )
             )
 
             sample_metrics = self._evaluator.evaluate(
@@ -205,7 +228,7 @@ class BenchmarkRunner:
                     character_error_rate=sample_metrics.character_error_rate,
                     elapsed_ms=result.elapsed_ms,
                     prediction_count=len(detections),
-                    ground_truth_count=len(gt_items),
+                    ground_truth_count=sum(not is_illegible(item) for item in gt_items),
                     predictions=detections,
                     ground_truths=gt_items,
                 )
@@ -435,20 +458,6 @@ class BenchmarkRunner:
         cv2.imwrite(str(output_path), stacked)
         return output_path
 
-    def _sample_to_ground_truths(self, sample: DatasetSample) -> list[RecognizedText]:
-        items: list[RecognizedText] = []
-        for ann in sample.annotations:
-            if self._ignore_illegible and not ann.legible:
-                continue
-            items.append(
-                RecognizedText(
-                    box=ann.box,
-                    text=ann.transcription,
-                    confidence=1.0,
-                )
-            )
-        return items
-
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -462,9 +471,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dataset-dir", type=Path, default=None)
     parser.add_argument(
+        "--full-test-set",
+        action="store_true",
+        help="Score every image in --dataset-dir instead of a 20%% split",
+    )
+    parser.add_argument(
         "--cnn-weights", type=Path, default=Path("outputs/best_text_cnn.pth")
     )
-    parser.add_argument("--east-model", type=Path, default=None)
+    parser.add_argument(
+        "--east-model",
+        type=Path,
+        default=Path("data/models/frozen_east_text_detection.pb"),
+    )
     parser.add_argument("--tesseract-cmd", type=str, default=None)
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/benchmark"))
     parser.add_argument("--max-samples", type=int, default=None)
@@ -479,6 +497,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.full_test_set and args.dataset_dir is None:
+        raise ValueError("--full-test-set requires --dataset-dir")
     override_cfg = args.override_config if args.override_config.is_file() else None
     config = load_merged_config(args.base_config, override_config_path=override_cfg)
 
@@ -488,6 +508,9 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"Dataset directory not found: {args.dataset_dir}")
         dataset_entry = {"name": args.dataset_dir.name, "root": str(args.dataset_dir)}
         config = {**config, "datasets": [dataset_entry]}
+        if args.full_test_set:
+            split_config = {**config.get("dataset", {}), **FULL_TEST_SET_SPLIT}
+            config = {**config, "dataset": split_config}
 
     _, _, test_samples = loader.load_splits_from_config(config)
 

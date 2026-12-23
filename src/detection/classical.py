@@ -1,3 +1,4 @@
+from itertools import combinations
 from typing import ClassVar
 
 import cv2
@@ -29,6 +30,9 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
     _THRESHOLD_METHODS: ClassVar[frozenset[str]] = frozenset({"otsu", "isodata"})
     _MAX_ENLARGEMENT: ClassVar[float] = 3.0
     _MIN_LETTER_SAMPLES: ClassVar[int] = 10
+    _LINE_CORE_WIDTH: ClassVar[int] = 24
+    _MIN_LINE_CORE_HEIGHT: ClassVar[int] = 5
+    _LONE_LINE_BLOCK_RATIO: ClassVar[float] = 8.0
 
     def __init__(
         self,
@@ -42,7 +46,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         min_area: int = 120,
         max_area_ratio: float = 0.85,
         min_aspect_ratio: float = 0.5,
-        max_aspect_ratio: float = 20.0,
+        max_aspect_ratio: float = 60.0,
         nms_threshold: float = 0.4,
         suppress_border_lines: bool = False,
         open_kernel_size: tuple[int, int] = (3, 3),
@@ -181,7 +185,14 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         if self._suppress_border_lines:
             edge_mask = self._remove_border_lines(edge_mask)
         closed_mask = self._apply_morphology(edge_mask)
-        candidates = self._extract_candidate_boxes(closed_mask, edge_mask, gray.shape)
+        candidates: list[BoundingBox] = []
+        if self._suppress_border_lines:
+            candidates, closed_mask = self._separate_stacked_lines(
+                closed_mask, edge_mask
+            )
+        candidates.extend(
+            self._extract_candidate_boxes(closed_mask, edge_mask, gray.shape)
+        )
         if not candidates:
             return []
 
@@ -491,21 +502,6 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
                     and box_h >= max(40, height // 18)
                 ):
                     continue
-                if box_h >= max(34, self._min_height * 3) and box_w >= max(
-                    32, self._min_width * 2
-                ):
-                    split_boxes = self._split_vertically_merged_box(
-                        x=x,
-                        y=y,
-                        box_w=box_w,
-                        box_h=box_h,
-                        edge_mask=edge_mask,
-                        image_width=width,
-                        max_area=max_area,
-                    )
-                    if split_boxes is not None:
-                        boxes.extend(split_boxes)
-                        continue
 
             roi_edges = edge_mask[y : y + box_h, x : x + box_w]
             edge_density = float(np.count_nonzero(roi_edges)) / float(area)
@@ -521,140 +517,104 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
             )
         return boxes
 
-    def _split_vertically_merged_box(
-        self,
-        x: int,
-        y: int,
-        box_w: int,
-        box_h: int,
-        edge_mask: np.ndarray,
-        image_width: int,
-        max_area: float,
-    ) -> list[BoundingBox] | None:
-        roi_edges = edge_mask[y : y + box_h, x : x + box_w]
-        col_spans = self._find_column_spans(roi_edges, box_w, box_h)
-        split_boxes: list[BoundingBox] = []
-        for col_start, col_end in col_spans:
-            sub_edges = roi_edges[:, col_start:col_end]
-            row_boxes = self._split_region_by_rows(
-                offset_x=x + col_start,
-                offset_y=y,
-                region_edges=sub_edges,
-                full_edge_mask=edge_mask,
-                image_width=image_width,
-                max_area=max_area,
-            )
-            if row_boxes is not None:
-                split_boxes.extend(row_boxes)
+    def _separate_stacked_lines(
+        self, closed_mask: np.ndarray, edge_mask: np.ndarray
+    ) -> tuple[list[BoundingBox], np.ndarray]:
+        line_cores = cv2.morphologyEx(
+            closed_mask,
+            cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (self._LINE_CORE_WIDTH, 1)),
+            borderType=cv2.BORDER_REPLICATE,
+        )
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(closed_mask)
+        min_block_height = 2 * self._MIN_LINE_CORE_HEIGHT
+        remaining_mask = closed_mask.copy()
+        boxes: list[BoundingBox] = []
+        for label, (x, y, width, height, _) in enumerate(stats[1:].tolist(), start=1):
+            if width < self._LINE_CORE_WIDTH or height < min_block_height:
                 continue
-            single_box = self._tighten_region_box(
-                offset_x=x + col_start,
-                offset_y=y,
-                region_edges=sub_edges,
-                full_edge_mask=edge_mask,
-                image_width=image_width,
-                max_area=max_area,
-            )
-            if single_box is not None:
-                split_boxes.append(single_box)
+            block = np.s_[y : y + height, x : x + width]
+            is_block = labels[block] == label
+            lines = self._find_separable_lines(line_cores[block] * is_block)
+            line_boxes = self._tighten_lines(lines, x, y, edge_mask)
+            if not self._can_replace_block(line_boxes, height):
+                continue
+            boxes.extend(line_boxes)
+            remaining_mask[block][is_block] = 0
+        return boxes, remaining_mask
 
-        if len(split_boxes) < 2:
-            return None
-        return split_boxes
+    def _can_replace_block(self, lines: list[BoundingBox], block_height: int) -> bool:
+        if len(lines) == 1:
+            return block_height >= self._LONE_LINE_BLOCK_RATIO * lines[0].height
+        return len(lines) > 1
 
-    def _find_column_spans(
+    def _find_separable_lines(self, core_mask: np.ndarray) -> list[BoundingBox]:
+        _, _, stats, _ = cv2.connectedComponentsWithStats(core_mask)
+        cores = [
+            BoundingBox(x_min=x, y_min=y, x_max=x + width, y_max=y + height)
+            for x, y, width, height, _ in stats[1:].tolist()
+            if height >= self._MIN_LINE_CORE_HEIGHT
+        ]
+        lines = self._join_side_by_side_cores(cores)
+        is_single_row = len(lines) > 1 and all(
+            self._vertical_overlap_ratio(first, second) >= 0.3
+            for first, second in combinations(lines, 2)
+        )
+        return [] if is_single_row else lines
+
+    def _join_side_by_side_cores(self, cores: list[BoundingBox]) -> list[BoundingBox]:
+        lines: list[BoundingBox] = []
+        for core in sorted(cores, key=lambda box: box.x_min):
+            joined = core
+            while neighbour := next(
+                (line for line in lines if self._is_side_by_side(line, joined)), None
+            ):
+                lines.remove(neighbour)
+                joined = BoundingBox(
+                    x_min=min(neighbour.x_min, joined.x_min),
+                    y_min=min(neighbour.y_min, joined.y_min),
+                    x_max=max(neighbour.x_max, joined.x_max),
+                    y_max=max(neighbour.y_max, joined.y_max),
+                )
+            lines.append(joined)
+        return lines
+
+    def _is_side_by_side(self, first: BoundingBox, second: BoundingBox) -> bool:
+        gap = max(first.x_min, second.x_min) - min(first.x_max, second.x_max)
+        return (
+            gap <= max(first.height, second.height)
+            and self._vertical_overlap_ratio(first, second) >= 0.5
+        )
+
+    def _vertical_overlap_ratio(self, first: BoundingBox, second: BoundingBox) -> float:
+        overlap = min(first.y_max, second.y_max) - max(first.y_min, second.y_min)
+        return overlap / float(min(first.height, second.height))
+
+    def _tighten_lines(
         self,
-        roi_edges: np.ndarray,
-        box_w: int,
-        box_h: int,
-    ) -> list[tuple[int, int]]:
-        if box_w < 80 or box_h < 36:
-            return [(0, box_w)]
-        col_counts = np.count_nonzero(roi_edges, axis=0).astype(np.float32)
-        col_peak = float(np.max(col_counts))
-        if col_peak < 3.0:
-            return [(0, box_w)]
-        col_threshold = max(1.0, col_peak * 0.06)
-        min_col_gap = max(12, box_h // 3)
-        spans = self._extract_active_spans(col_counts, col_threshold, min_col_gap)
-        valid = [(s, e) for s, e in spans if (e - s) >= self._min_width]
-        return valid if len(valid) >= 2 else [(0, box_w)]
-
-    def _split_region_by_rows(
-        self,
+        lines: list[BoundingBox],
         offset_x: int,
         offset_y: int,
-        region_edges: np.ndarray,
-        full_edge_mask: np.ndarray,
-        image_width: int,
-        max_area: float,
-    ) -> list[BoundingBox] | None:
-        region_h, _ = region_edges.shape
-        row_counts = np.count_nonzero(region_edges, axis=1).astype(np.float32)
-        peak = float(np.max(row_counts))
-        if peak < 3.0:
-            return None
-        min_row = float(np.percentile(row_counts, 10.0))
-        active_threshold = max(
-            1.0, min(peak * 0.34, min_row + (0.28 * max(0.0, peak - min_row)))
-        )
-        min_gap_rows = max(2, region_h // 40)
-        merged_spans = self._extract_active_spans(
-            row_counts, active_threshold, min_gap_rows
-        )
-        if len(merged_spans) < 2:
-            return None
-
-        sub_boxes: list[BoundingBox] = []
-        min_band_peak = max(3.0, min(peak * 0.15, float(self._min_width)))
-        for band_start, band_end in merged_spans:
-            band_h = band_end - band_start
-            if band_h < self._min_height:
-                continue
-            if float(np.max(row_counts[band_start:band_end])) < min_band_peak:
-                continue
+        edge_mask: np.ndarray,
+    ) -> list[BoundingBox]:
+        image_height, image_width = edge_mask.shape[:2]
+        max_area = float(image_height * image_width) * self._max_area_ratio
+        boxes: list[BoundingBox] = []
+        for line in lines:
+            x_min, y_min = offset_x + line.x_min, offset_y + line.y_min
             box = self._tighten_region_box(
-                offset_x=offset_x,
-                offset_y=offset_y + band_start,
-                region_edges=region_edges[band_start:band_end, :],
-                full_edge_mask=full_edge_mask,
+                offset_x=x_min,
+                offset_y=y_min,
+                region_edges=edge_mask[
+                    y_min : y_min + line.height, x_min : x_min + line.width
+                ],
+                full_edge_mask=edge_mask,
                 image_width=image_width,
                 max_area=max_area,
             )
             if box is not None:
-                sub_boxes.append(box)
-
-        return sub_boxes if len(sub_boxes) >= 2 else None
-
-    def _extract_active_spans(
-        self,
-        profile: np.ndarray,
-        threshold: float,
-        min_gap: int,
-    ) -> list[tuple[int, int]]:
-        raw_spans: list[tuple[int, int]] = []
-        in_span = False
-        span_start = 0
-        for idx, count in enumerate(profile):
-            if count > threshold:
-                if not in_span:
-                    span_start = idx
-                    in_span = True
-            elif in_span:
-                raw_spans.append((span_start, idx))
-                in_span = False
-        if in_span:
-            raw_spans.append((span_start, len(profile)))
-        if len(raw_spans) <= 1:
-            return raw_spans
-        merged: list[tuple[int, int]] = [raw_spans[0]]
-        for next_start, next_end in raw_spans[1:]:
-            prev_start, prev_end = merged[-1]
-            if (next_start - prev_end) < min_gap:
-                merged[-1] = (prev_start, next_end)
-            else:
-                merged.append((next_start, next_end))
-        return merged
+                boxes.append(box)
+        return boxes
 
     def _tighten_region_box(
         self,
@@ -804,7 +764,6 @@ def build_text_proposal_detector(
         min_area=45,
         max_area_ratio=0.35,
         min_aspect_ratio=0.18,
-        max_aspect_ratio=40.0,
         suppress_border_lines=True,
         min_letter_height=min_letter_height,
     )

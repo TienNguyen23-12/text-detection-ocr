@@ -402,6 +402,8 @@ class ICDAR2015DatasetLoaderTests(unittest.TestCase):
             self.assertEqual(crop_samples[0].source, "synthtext")
             self.assertEqual(crop_samples[0].annotations[0].box.width, 64)
             self.assertEqual(crop_samples[0].annotations[0].box.height, 32)
+            self.assertEqual(crop_samples[0].annotations[0].transcription, "")
+            self.assertTrue(crop_samples[0].annotations[0].legible)
 
     def test_collect_image_files_fast_respects_early_stop_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

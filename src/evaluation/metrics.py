@@ -1,25 +1,89 @@
 from collections.abc import Sequence
+from itertools import groupby
 
 import numpy as np
 
 from src.core.interfaces import BaseEvaluator
 from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
 
+ILLEGIBLE_TEXT = "###"
+IGNORED_REGION_MIN_COVERAGE = 0.5
+SAME_LINE_MIN_VERTICAL_OVERLAP = 0.5
+SAME_LINE_MAX_GAP_IN_HEIGHTS = 1.0
+
+
+def compute_intersection_area(box_a: BoundingBox, box_b: BoundingBox) -> int:
+    inter_width = min(box_a.x_max, box_b.x_max) - max(box_a.x_min, box_b.x_min)
+    inter_height = min(box_a.y_max, box_b.y_max) - max(box_a.y_min, box_b.y_min)
+    return max(0, inter_width) * max(0, inter_height)
+
 
 def compute_box_iou(box_a: BoundingBox, box_b: BoundingBox) -> float:
-    inter_x_min = max(box_a.x_min, box_b.x_min)
-    inter_y_min = max(box_a.y_min, box_b.y_min)
-    inter_x_max = min(box_a.x_max, box_b.x_max)
-    inter_y_max = min(box_a.y_max, box_b.y_max)
-    inter_width = max(0, inter_x_max - inter_x_min)
-    inter_height = max(0, inter_y_max - inter_y_min)
-    intersection = inter_width * inter_height
+    intersection = compute_intersection_area(box_a, box_b)
     if intersection == 0:
         return 0.0
     union = box_a.area + box_b.area - intersection
     if union <= 0:
         return 0.0
     return float(intersection / union)
+
+
+def is_illegible(item: RecognizedText) -> bool:
+    return item.text.strip() == ILLEGIBLE_TEXT
+
+
+def merge_into_text_lines(items: list[RecognizedText]) -> list[RecognizedText]:
+    legible = [item for item in items if not is_illegible(item)]
+    illegible = [item for item in items if is_illegible(item)]
+    return [
+        _merge_line(line)
+        for group in (legible, illegible)
+        for line in _group_by_text_line(group)
+    ]
+
+
+def _group_by_text_line(items: list[RecognizedText]) -> list[list[RecognizedText]]:
+    lines: list[list[RecognizedText]] = []
+    for item in sorted(items, key=lambda entry: entry.box.x_min):
+        reachable = [line for line in lines if _continues_line(line[-1].box, item.box)]
+        if reachable:
+            max(reachable, key=lambda line: line[-1].box.x_max).append(item)
+        else:
+            lines.append([item])
+    return lines
+
+
+def _continues_line(previous: BoundingBox, current: BoundingBox) -> bool:
+    vertical_overlap = min(previous.y_max, current.y_max) - max(
+        previous.y_min, current.y_min
+    )
+    if vertical_overlap < SAME_LINE_MIN_VERTICAL_OVERLAP * min(
+        previous.height, current.height
+    ):
+        return False
+    gap = current.x_min - previous.x_max
+    return gap <= SAME_LINE_MAX_GAP_IN_HEIGHTS * max(previous.height, current.height)
+
+
+def _merge_line(line: list[RecognizedText]) -> RecognizedText:
+    if len(line) == 1:
+        return line[0]
+    text = (
+        ILLEGIBLE_TEXT
+        if is_illegible(line[0])
+        else " ".join(item.text.strip() for item in line if item.text.strip())
+    )
+    return RecognizedText(
+        box=BoundingBox(
+            x_min=min(item.box.x_min for item in line),
+            y_min=min(item.box.y_min for item in line),
+            x_max=max(item.box.x_max for item in line),
+            y_max=max(item.box.y_max for item in line),
+            confidence=float(np.mean([item.box.confidence for item in line])),
+        ),
+        text=text,
+        confidence=float(np.mean([item.confidence for item in line])),
+    )
 
 
 def normalize_ocr_text(text: str, case_sensitive: bool = False) -> str:
@@ -115,11 +179,10 @@ def compute_average_precision(
     precisions: list[float] = []
     recalls: list[float] = []
 
-    for _, is_tp in ordered:
-        if is_tp:
-            tp_cum += 1
-        else:
-            fp_cum += 1
+    for _, tied_items in groupby(ordered, key=lambda item: item[0]):
+        tied_flags = [is_tp for _, is_tp in tied_items]
+        tp_cum += tied_flags.count(True)
+        fp_cum += tied_flags.count(False)
         precisions.append(tp_cum / (tp_cum + fp_cum))
         recalls.append(tp_cum / total_ground_truths)
 
@@ -194,6 +257,7 @@ class OCREvaluator(BaseEvaluator):
             matched, tp_flags = match_predictions_to_ground_truth(
                 ordered_preds, filtered_gt, iou_threshold=self._iou_threshold
             )
+            on_ignored_region = self._flag_ignored_predictions(ordered_preds, gt_list)
             matched_gt_ids = {id(gt_item) for _, gt_item, _ in matched}
             unmatched_text_lengths += sum(
                 self._normalized_length(item)
@@ -203,7 +267,11 @@ class OCREvaluator(BaseEvaluator):
             for pred_item, gt_item, iou in matched:
                 ious.append(iou)
                 matched_pairs_all.append((pred_item, gt_item))
-            for pred_item, is_tp in zip(ordered_preds, tp_flags, strict=True):
+            for pred_item, is_tp, is_ignored in zip(
+                ordered_preds, tp_flags, on_ignored_region, strict=True
+            ):
+                if is_ignored and not is_tp:
+                    continue
                 scored_flags.append((pred_item.box.confidence, is_tp))
                 if is_tp:
                     total_tp += 1
@@ -216,9 +284,10 @@ class OCREvaluator(BaseEvaluator):
                 )
                 sweep_flags[threshold].extend(
                     (pred_item.box.confidence, is_tp)
-                    for pred_item, is_tp in zip(
-                        ordered_preds, sweep_tp_flags, strict=True
+                    for pred_item, is_tp, is_ignored in zip(
+                        ordered_preds, sweep_tp_flags, on_ignored_region, strict=True
                     )
+                    if is_tp or not is_ignored
                 )
 
         total_preds = total_tp + total_fp
@@ -235,8 +304,13 @@ class OCREvaluator(BaseEvaluator):
             compute_average_precision(flags, total_gt) for flags in sweep_flags.values()
         ]
 
-        word_accuracy, cer, wer = self._compute_recognition_metrics(matched_pairs_all)
-        matched_char_distance = self._matched_char_distance(matched_pairs_all)
+        transcribed_pairs = [
+            (pred_item, gt_item)
+            for pred_item, gt_item in matched_pairs_all
+            if gt_item.text.strip()
+        ]
+        word_accuracy, cer, wer = self._compute_recognition_metrics(transcribed_pairs)
+        matched_char_distance = self._matched_char_distance(transcribed_pairs)
         end_to_end_cer = (
             (matched_char_distance + unmatched_text_lengths) / gt_char_total
             if gt_char_total > 0
@@ -278,10 +352,23 @@ class OCREvaluator(BaseEvaluator):
     ) -> list[RecognizedText]:
         if not self._ignore_illegible:
             return list(ground_truths)
+        return [item for item in ground_truths if not is_illegible(item)]
+
+    def _flag_ignored_predictions(
+        self,
+        predictions: list[RecognizedText],
+        ground_truths: list[RecognizedText],
+    ) -> list[bool]:
+        if not self._ignore_illegible:
+            return [False] * len(predictions)
+        ignored_boxes = [item.box for item in ground_truths if is_illegible(item)]
         return [
-            item
-            for item in ground_truths
-            if item.text.strip() and item.text.strip() != "###"
+            any(
+                compute_intersection_area(pred.box, region)
+                > IGNORED_REGION_MIN_COVERAGE * pred.box.area
+                for region in ignored_boxes
+            )
+            for pred in predictions
         ]
 
     def _compute_recognition_metrics(
