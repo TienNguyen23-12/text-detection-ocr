@@ -563,9 +563,25 @@ class ResizeLongSideTests(unittest.TestCase):
         self.assertIsNone(transform)
         self.assertIsNot(output, image)
 
-    def test_rejects_non_positive_limit(self) -> None:
-        with self.assertRaises(ValueError):
-            ResizeLongSidePreprocessor(max_long_side=0)
+    def test_enlarges_undersized_image_and_reports_scale(self) -> None:
+        thumbnail = np.full((320, 240, 3), 200, dtype=np.uint8)
+
+        resized, transform = ResizeLongSidePreprocessor(
+            max_long_side=1200, min_long_side=640
+        ).process_with_transform(thumbnail)
+
+        self.assertEqual(resized.shape, (640, 480, 3))
+        self.assertEqual(resized.dtype, np.uint8)
+        np.testing.assert_allclose(transform, np.diag([2.0, 2.0, 1.0]))
+
+    def test_rejects_invalid_limits(self) -> None:
+        for limits in (
+            {"max_long_side": 0},
+            {"min_long_side": -1},
+            {"max_long_side": 600, "min_long_side": 640},
+        ):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                ResizeLongSidePreprocessor(**limits)
 
 
 class DipPresetTests(unittest.TestCase):
@@ -578,6 +594,17 @@ class DipPresetTests(unittest.TestCase):
             names, ["resize", "deskew", "flat_field", "adaptive_restore", "clahe"]
         )
         self.assertTrue(set(DEFAULT_OCR_SKIP_STAGES).issubset(names))
+
+    def test_default_resize_enlarges_thumbnails_but_not_video_frames(self) -> None:
+        resize_step = build_default_dip_preprocessors()[0]
+        expected_long_sides = {(272, 240): 640, (360, 640): 640, (1000, 754): 1000}
+
+        for (height, width), expected in expected_long_sides.items():
+            with self.subTest(height=height, width=width):
+                resized = resize_step.process(
+                    np.full((height, width, 3), 200, dtype=np.uint8)
+                )
+                self.assertEqual(max(resized.shape[:2]), expected)
         self.assertNotIn("flat_field", DEFAULT_OCR_SKIP_STAGES)
 
 

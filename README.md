@@ -103,16 +103,16 @@ Text detection measured on 2026-12-23 at IoU 0.5. Ground truth and predictions a
 |---|---|---|---|---|---|
 | 1. Sobel baseline | 0.751 | 0.608 | 0.672 | 0.487 | 0.885 |
 | 2. DIP + Sobel | **0.753** | 0.607 | 0.672 | 0.489 | 0.885 |
-| 3. DIP + Deep CNN (proposed) | 0.717 | **0.777** | **0.746** | **0.691** | **0.991** |
+| 3. DIP + Deep CNN (proposed) | 0.717 | **0.778** | **0.746** | **0.692** | **0.991** |
 | 4. DIP + pretrained EAST, 1280x1280 | 0.727 | 0.740 | 0.734 | 0.617 | 0.868 |
 
-Preset 3 beats the baseline: recall +0.169 (95% interval 0.127 to 0.212) and F1 +0.074 (0.042 to 0.107), at the cost of precision (-0.034, interval -0.061 to -0.009). Against EAST its recall is higher (+0.038, interval 0.006 to 0.068), but the F1 difference of 0.013 is not conclusive (-0.030 to 0.053), so the two are on a par in F1. All classical detectors use the same width-to-height limit of 60.
+Preset 3 beats the baseline: recall +0.170 (95% interval 0.128 to 0.213) and F1 +0.074 (0.042 to 0.107), at the cost of precision (-0.034, interval -0.061 to -0.009). Against EAST its recall is higher (+0.038, interval 0.007 to 0.069), but the F1 difference of 0.013 is not conclusive (-0.030 to 0.053), so the two are on a par in F1. All classical detectors use the same width-to-height limit of 60.
 
 The proposal detector of preset 3 cuts blocks of touching lines apart with a 24x1 morphological opening. Together with the limit of 60 (40 before), this raised the F1 of preset 3 from 0.692 to 0.746 and lowered its end-to-end CER from 0.601 to 0.474. Both values were chosen on FUNSD training forms.
 
 About three quarters of the boxes of presets 1 and 2 have confidence 1.0. Boxes with equal confidence count as one step in mAP, so the value does not depend on the image order, but it says little about how well these presets rank their boxes; compare presets by F1. The receipt is a web image that was also used to tune the preprocessing and the detector, so its score is an illustration, not evidence on unseen images.
 
-DIP preprocessing helps preset 3 most on degraded forms: F1 rises from 0.228 to 0.747 with salt-and-pepper noise and from 0.158 to 0.754 at 8 degrees of rotation. It does not improve detection on clean forms.
+DIP preprocessing helps preset 3 most on degraded forms: F1 rises from 0.228 to 0.747 with salt-and-pepper noise and from 0.159 to 0.755 at 8 degrees of rotation. It does not improve detection on clean forms.
 
 The demo uses the same detector settings as this table for still images. Camera and video run EAST at 320x320 to stay responsive, so preset 4 misses more small text there.
 
@@ -125,7 +125,7 @@ The demo uses the same detector settings as this table for still images. Camera 
 | 3. DIP + Deep CNN (proposed) | **0.474** | 0.129 | 0.365 | 0.482 |
 | 4. DIP + pretrained EAST, 1280x1280 | 0.865 | 0.440 | 1.076 | 0.208 |
 
-End-to-end CER also counts missed lines and false boxes. The proposed preset 3 has the lowest value, 0.340 below the baseline (95% interval 0.230 to 0.448, better on 36 of 50 forms), but 0.474 is still high: missed text adds 0.181, false boxes 0.188 and misread characters 0.106. It has the lowest precision of the four presets, and it reads its matched lines slightly less accurately than presets 1 and 2; it also matches more lines (1,929 against 1,509 for the baseline), so the matched-line columns do not cover the same text.
+End-to-end CER also counts missed lines and false boxes. The proposed preset 3 has the lowest value, 0.340 below the baseline (95% interval 0.230 to 0.449, better on 36 of 50 forms), but 0.474 is still high: missed text adds 0.180, false boxes 0.188 and misread characters 0.106. It has the lowest precision of the four presets, and it reads its matched lines slightly less accurately than presets 1 and 2; it also matches more lines (1,931 against 1,509 for the baseline), so the matched-line columns do not cover the same text.
 
 These numbers need `data/models/tessdata/eng.traineddata`. Without it Tesseract uses its bundled model and the CER changes.
 
@@ -135,16 +135,16 @@ Detection F1 of preset 3 on the same 50 forms. Each "without" row removes one st
 
 | Preprocessing | Clean | Salt-pepper | Gaussian | Motion blur | Low light | Uneven light | Rotated 8° |
 |---|---|---|---|---|---|---|---|
-| None | 0.748 | 0.228 | **0.749** | 0.709 | 0.758 | 0.746 | 0.158 |
-| Full DIP | 0.746 | **0.747** | 0.736 | 0.706 | 0.756 | 0.737 | 0.754 |
-| Without deskew | 0.748 | **0.747** | 0.730 | 0.710 | **0.760** | 0.745 | 0.159 |
-| Without adaptive restore | 0.746 | 0.229 | 0.740 | 0.706 | 0.756 | 0.737 | 0.754 |
-| Without flat-field | 0.746 | **0.747** | 0.736 | 0.706 | 0.756 | 0.737 | 0.754 |
-| Without CLAHE | 0.746 | 0.745 | 0.735 | 0.706 | 0.754 | 0.738 | 0.755 |
-| Homomorphic instead of flat-field | **0.756** | 0.735 | 0.742 | 0.658 | 0.754 | **0.747** | **0.756** |
-| Deskew + Wiener + CLAHE | 0.247 | 0.016 | 0.211 | **0.728** | 0.255 | 0.219 | 0.240 |
+| None | 0.747 | 0.228 | **0.749** | 0.708 | 0.759 | 0.746 | 0.159 |
+| Full DIP | 0.746 | **0.747** | 0.737 | 0.705 | 0.756 | 0.738 | 0.755 |
+| Without deskew | 0.748 | **0.747** | 0.731 | 0.709 | **0.760** | 0.745 | 0.160 |
+| Without adaptive restore | 0.746 | 0.229 | 0.741 | 0.705 | 0.756 | 0.738 | 0.755 |
+| Without flat-field | 0.746 | **0.747** | 0.737 | 0.705 | 0.756 | 0.738 | 0.755 |
+| Without CLAHE | 0.746 | 0.745 | 0.736 | 0.705 | 0.755 | 0.739 | 0.755 |
+| Homomorphic instead of flat-field | **0.757** | 0.735 | 0.743 | 0.659 | 0.754 | **0.748** | **0.756** |
+| Deskew + Wiener + CLAHE | 0.246 | 0.015 | 0.212 | **0.728** | 0.255 | 0.219 | 0.240 |
 
-- Deskew and adaptive restore bring all of the gain, each on one condition. Under Gaussian noise the full chain scores 0.013 lower than no preprocessing, which is not conclusive (95% interval -0.030 to 0.004).
+- Deskew and adaptive restore bring all of the gain, each on one condition. Under Gaussian noise the full chain scores 0.012 lower than no preprocessing, which is not conclusive (95% interval -0.030 to 0.005).
 - Flat-field changes no score here, and CLAHE changes F1 by at most 0.002.
 - Wiener helps only on motion blur, the condition it is set for, and breaks detection everywhere else.
-- The resize step cannot be judged on this set: every form is 1000 px long, below its 1200 px limit.
+- The resize step does not act on these forms: they are 1000 px long, and it only shrinks images above 1200 px and enlarges images below 640 px. On crops of the same forms shrunk to half size (300 px long), enlarging raises F1 from 0.674 to 0.775 (95% interval of the gain 0.023 to 0.180). On small images whose letters keep their size or are larger, the change is not conclusive.
