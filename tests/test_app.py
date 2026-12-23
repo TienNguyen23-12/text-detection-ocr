@@ -1,8 +1,10 @@
 import importlib.util
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -107,6 +109,25 @@ class ReloadableStubDetector(BaseTextDetector):
 
     def reload_weights(self, weights_path: str | Path) -> None:
         self.reloaded_paths.append(Path(weights_path))
+
+
+class GatedPipeline:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.seen_values: list[int] = []
+
+    def run(self, image: np.ndarray) -> PipelineResult:
+        self.seen_values.append(int(image[0, 0, 0]))
+        self.entered.set()
+        self.release.wait(5.0)
+        return PipelineResult(
+            source_image=image,
+            preprocessed_image=image,
+            detections=[],
+            artifacts=[],
+            elapsed_ms=1.0,
+        )
 
 
 class FakeSyncRunner:
@@ -337,6 +358,46 @@ class PyQt6AppTests(unittest.TestCase):
         self.assertEqual(window.language_combo.count(), 1)
         self.assertEqual(window.language_combo.currentData(), "eng")
         self.assertNotIn("vie", window.language_combo.currentText().lower())
+        window.close()
+
+    def _process_events_until_idle(self, window: MainWindow) -> None:
+        deadline = monotonic() + 5.0
+        while monotonic() < deadline:
+            self._app.processEvents()
+            if window._worker.isFinished() and window._pending_launch is None:
+                self._app.processEvents()
+                return
+            window._worker.wait(10)
+
+    def test_latest_image_is_processed_after_busy_worker_finishes(self) -> None:
+        window = MainWindow()
+        pipeline = GatedPipeline()
+        with patch.object(window, "_try_build_active_pipeline", return_value=pipeline):
+            window.run_on_image(np.full((20, 20, 3), 10, dtype=np.uint8))
+            self.assertTrue(pipeline.entered.wait(5.0))
+            window.run_on_image(np.full((20, 20, 3), 20, dtype=np.uint8))
+            window.run_on_image(np.full((20, 20, 3), 30, dtype=np.uint8))
+            pipeline.release.set()
+            self._process_events_until_idle(window)
+
+        self.assertEqual(pipeline.seen_values, [10, 30])
+        self.assertIsNotNone(window._last_result)
+        self.assertEqual(int(window._last_result.source_image[0, 0, 0]), 30)
+        window.close()
+
+    def test_stop_button_discards_image_waiting_for_busy_worker(self) -> None:
+        window = MainWindow()
+        pipeline = GatedPipeline()
+        with patch.object(window, "_try_build_active_pipeline", return_value=pipeline):
+            window.run_on_image(np.full((20, 20, 3), 10, dtype=np.uint8))
+            self.assertTrue(pipeline.entered.wait(5.0))
+            window.run_on_image(np.full((20, 20, 3), 20, dtype=np.uint8))
+            pipeline.release.set()
+            window._stop_worker()
+            self._process_events_until_idle(window)
+
+        self.assertEqual(pipeline.seen_values, [10])
+        self.assertIsNone(window._last_result)
         window.close()
 
     def test_main_window_saves_edited_feedback_and_flushes_on_close(self) -> None:
