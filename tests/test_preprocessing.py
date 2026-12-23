@@ -8,6 +8,8 @@ from src.preprocessing.binarization import (
     AdaptiveThresholdPreprocessor,
     MorphologyCleanupPreprocessor,
     OtsuThresholdPreprocessor,
+    compute_isodata_threshold,
+    iterate_isodata_threshold,
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
@@ -356,6 +358,25 @@ class BinarizationAndMorphologyTests(unittest.TestCase):
         adaptive_mask = adaptive.process(img)
         self.assertEqual(adaptive_mask.dtype, np.uint8)
         self.assertTrue(set(np.unique(adaptive_mask).tolist()).issubset({0, 255}))
+
+    def test_isodata_matches_worked_example_from_course_slides(self) -> None:
+        histogram = np.array([0.09, 0.2, 0.1, 0.06, 0.06, 0.08, 0.35, 0.04, 0.01, 0.01])
+        threshold = iterate_isodata_threshold(histogram, initial_threshold=5.0)
+        self.assertAlmostEqual(threshold, 3.54, places=2)
+
+    def test_isodata_separates_two_intensity_groups(self) -> None:
+        img = np.full((32, 32), 200, dtype=np.uint8)
+        img[8:16, 8:16] = 40
+        self.assertAlmostEqual(compute_isodata_threshold(img), 120.0, places=3)
+
+    def test_isodata_returns_the_level_of_a_flat_image(self) -> None:
+        for level in (0, 90, 255):
+            flat = np.full((16, 16), level, dtype=np.uint8)
+            self.assertAlmostEqual(compute_isodata_threshold(flat), float(level))
+
+    def test_isodata_rejects_empty_histogram(self) -> None:
+        with self.assertRaises(ValueError):
+            iterate_isodata_threshold(np.zeros(256), initial_threshold=10.0)
 
     def test_morphology_cleanup_removes_isolated_specks(self) -> None:
         mask = np.zeros((32, 32), dtype=np.uint8)

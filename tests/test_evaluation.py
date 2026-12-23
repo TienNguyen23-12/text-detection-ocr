@@ -11,6 +11,7 @@ from src.core.interfaces import BaseTextDetector, BaseTextRecognizer
 from src.core.models import BoundingBox, EvaluationMetrics, RecognizedText
 from src.evaluation.benchmark import (
     BenchmarkRunner,
+    build_classical_detector_pipelines,
     build_default_benchmark_pipelines,
 )
 from src.evaluation.benchmark import (
@@ -300,6 +301,66 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("1_classical_baseline", pipelines)
         self.assertIn("2_dip_classical", pipelines)
         self.assertEqual(len(pipelines), 2)
+
+    def test_classical_detector_comparison_varies_only_the_detector(self) -> None:
+        pipelines = build_classical_detector_pipelines()
+        self.assertEqual(
+            list(pipelines),
+            [
+                "sobel_otsu",
+                "sobel_isodata",
+                "canny",
+                "morph_gradient_otsu",
+                "morph_gradient_isodata",
+            ],
+        )
+        detector_names = {item._detector.name for item in pipelines.values()}
+        self.assertEqual(len(detector_names), len(pipelines))
+        for pipeline in pipelines.values():
+            self.assertEqual(pipeline._preprocessors, [])
+
+    def test_detector_comparison_csv_reports_only_detection_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            box = BoundingBox(x_min=15, y_min=20, x_max=95, y_max=55)
+            sample = _make_sample(
+                root,
+                "sample",
+                [TextAnnotation(box=box, transcription="HCMUTE", legible=True)],
+            )
+            results = BenchmarkRunner().compare_detectors(
+                build_classical_detector_pipelines(), [sample], root / "out"
+            )
+            csv_path = root / "out" / "detector_comparison.csv"
+            with csv_path.open("r", encoding="utf-8", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+
+        self.assertEqual(len(results), 5)
+        self.assertEqual(
+            [row["config_name"] for row in rows],
+            list(build_classical_detector_pipelines()),
+        )
+        self.assertIn("f1_score", rows[0])
+        self.assertNotIn("cer", rows[0])
+
+    def test_benchmark_main_compares_detectors_without_ocr(self) -> None:
+        with (
+            patch("src.evaluation.benchmark.load_merged_config", return_value={}),
+            patch(
+                "src.evaluation.benchmark.ICDAR2015DatasetLoader.load_splits_from_config",
+                return_value=([], [], [object()]),
+            ),
+            patch(
+                "src.evaluation.benchmark.BenchmarkRunner.compare_detectors",
+                return_value=[],
+            ) as compare_detectors,
+            patch("src.evaluation.benchmark.BenchmarkRunner.run_suite") as run_suite,
+        ):
+            exit_code = benchmark_main(["--compare-detectors"])
+
+        self.assertEqual(exit_code, 0)
+        compare_detectors.assert_called_once()
+        run_suite.assert_not_called()
 
     def test_dip_benchmark_pipeline_uses_same_chain_as_demo_app(self) -> None:
         pipeline = build_default_benchmark_pipelines()["2_dip_classical"]

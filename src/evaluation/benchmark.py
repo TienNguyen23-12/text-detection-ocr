@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from src.core.image_utils import draw_ocr_overlay, map_detections_to_source_frame
-from src.core.interfaces import BasePreprocessor
+from src.core.interfaces import BasePreprocessor, BaseTextRecognizer
 from src.core.models import EvaluationMetrics, RecognizedText
 from src.detection import (
     ClassicalMorphologyTextDetector,
@@ -111,6 +111,39 @@ def build_default_benchmark_pipelines(
         )
 
     return pipelines
+
+
+class DetectionOnlyRecognizer(BaseTextRecognizer):
+    @property
+    def name(self) -> str:
+        return "detection_only"
+
+    def recognize(self, roi_image: np.ndarray) -> tuple[str, float]:
+        return ("", 0.0)
+
+
+def build_classical_detector_pipelines() -> dict[str, TextDetectionOCRPipeline]:
+    detectors = {
+        "sobel_otsu": ClassicalMorphologyTextDetector(edge_method="sobel"),
+        "sobel_isodata": ClassicalMorphologyTextDetector(
+            edge_method="sobel", threshold_method="isodata"
+        ),
+        "canny": ClassicalMorphologyTextDetector(edge_method="canny"),
+        "morph_gradient_otsu": ClassicalMorphologyTextDetector(
+            edge_method="morph_gradient"
+        ),
+        "morph_gradient_isodata": ClassicalMorphologyTextDetector(
+            edge_method="morph_gradient", threshold_method="isodata"
+        ),
+    }
+    return {
+        config_name: TextDetectionOCRPipeline(
+            preprocessors=[],
+            detector=detector,
+            recognizer=DetectionOnlyRecognizer(),
+        )
+        for config_name, detector in detectors.items()
+    }
 
 
 class BenchmarkRunner:
@@ -220,6 +253,55 @@ class BenchmarkRunner:
 
         self.save_comparison_csv(results, out_dir / "benchmark_comparison.csv")
         return results
+
+    def compare_detectors(
+        self,
+        pipelines: dict[str, TextDetectionOCRPipeline],
+        samples: list[DatasetSample],
+        output_dir: Path,
+        max_samples: int | None = None,
+    ) -> list[BenchmarkRunResult]:
+        results = [
+            self.evaluate_pipeline(config_name, pipeline, samples, max_samples)
+            for config_name, pipeline in pipelines.items()
+        ]
+        self.save_detector_csv(results, Path(output_dir) / "detector_comparison.csv")
+        return results
+
+    def save_detector_csv(
+        self, results: list[BenchmarkRunResult], output_path: Path
+    ) -> Path:
+        csv_path = Path(output_path)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with csv_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(
+                [
+                    "config_name",
+                    "sample_count",
+                    "precision",
+                    "recall",
+                    "f1_score",
+                    "mean_iou",
+                    "mAP",
+                    "fps",
+                ]
+            )
+            for item in results:
+                m = item.metrics
+                writer.writerow(
+                    [
+                        item.config_name,
+                        item.sample_count,
+                        f"{m.precision:.6f}",
+                        f"{m.recall:.6f}",
+                        f"{m.f1_score:.6f}",
+                        f"{m.mean_iou:.6f}",
+                        f"{m.mean_average_precision:.6f}",
+                        f"{m.fps:.4f}",
+                    ]
+                )
+        return csv_path
 
     def save_comparison_csv(
         self, results: list[BenchmarkRunResult], output_path: Path
@@ -387,6 +469,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/benchmark"))
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--num-visual-cases", type=int, default=3)
+    parser.add_argument(
+        "--compare-detectors",
+        action="store_true",
+        help="Compare classical edge and threshold methods without OCR",
+    )
     return parser
 
 
@@ -410,9 +497,25 @@ def main(argv: list[str] | None = None) -> int:
             "Add data or adjust dataset split ratios."
         )
 
+    iou_threshold = float(config.get("evaluation", {}).get("iou_threshold", 0.5))
+    runner = BenchmarkRunner(evaluator=OCREvaluator(iou_threshold=iou_threshold))
+    if args.compare_detectors:
+        comparison = runner.compare_detectors(
+            pipelines=build_classical_detector_pipelines(),
+            samples=test_samples,
+            output_dir=args.output_dir,
+            max_samples=args.max_samples,
+        )
+        for res in comparison:
+            print(
+                f"{res.config_name}: P={res.metrics.precision:.4f}, "
+                f"R={res.metrics.recall:.4f}, F1={res.metrics.f1_score:.4f}, "
+                f"IoU={res.metrics.mean_iou:.4f}, FPS={res.metrics.fps:.2f}"
+            )
+        return 0
+
     from src.app.worker import resolve_tesseract_cmd
 
-    iou_threshold = float(config.get("evaluation", {}).get("iou_threshold", 0.5))
     language = str(config.get("recognition", {}).get("language", "eng"))
     tesseract_cmd = args.tesseract_cmd or resolve_tesseract_cmd()
     pipelines = build_default_benchmark_pipelines(
@@ -421,7 +524,6 @@ def main(argv: list[str] | None = None) -> int:
         tesseract_cmd=tesseract_cmd,
         language=language,
     )
-    runner = BenchmarkRunner(evaluator=OCREvaluator(iou_threshold=iou_threshold))
     results = runner.run_suite(
         pipelines=pipelines,
         samples=test_samples,

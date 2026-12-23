@@ -4,6 +4,8 @@ from src.preprocessing.binarization import (
     AdaptiveThresholdPreprocessor,
     MorphologyCleanupPreprocessor,
     OtsuThresholdPreprocessor,
+    compute_isodata_threshold,
+    iterate_isodata_threshold,
 )
 from src.preprocessing.contrast import (
     ClaheContrastPreprocessor,
@@ -41,4 +43,6 @@ __all__ = [
     "UnsharpMaskPreprocessor",
     "WienerDeblurPreprocessor",
     "compute_gaussian_kernel_size",
+    "compute_isodata_threshold",
+    "iterate_isodata_threshold",
 ]
