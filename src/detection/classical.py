@@ -12,6 +12,7 @@ from src.core.image_utils import (
 )
 from src.core.interfaces import BaseTextDetector
 from src.core.models import BoundingBox
+from src.detection.machine_codes import is_barcode, remove_matrix_codes
 from src.preprocessing.binarization import compute_isodata_threshold
 
 
@@ -187,6 +188,7 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
         closed_mask = self._apply_morphology(edge_mask)
         candidates: list[BoundingBox] = []
         if self._suppress_border_lines:
+            closed_mask = remove_matrix_codes(closed_mask, gray)
             candidates, closed_mask = self._separate_stacked_lines(
                 closed_mask, edge_mask
             )
@@ -198,7 +200,8 @@ class ClassicalMorphologyTextDetector(BaseTextDetector):
 
         filtered = self._apply_nms(candidates)
         if self._suppress_border_lines:
-            filtered = self._filter_tiny_fragments(filtered)
+            text_boxes = [box for box in filtered if not is_barcode(gray, box)]
+            filtered = self._filter_tiny_fragments(text_boxes)
         return filtered
 
     def _filter_tiny_fragments(self, boxes: list[BoundingBox]) -> list[BoundingBox]:
