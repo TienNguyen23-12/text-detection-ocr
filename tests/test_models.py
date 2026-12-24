@@ -17,6 +17,7 @@ from src.detection import (
     TextRegionCNN,
     build_text_proposal_detector,
 )
+from src.detection.machine_codes import remove_matrix_codes
 from src.evaluation.metrics import compute_box_iou
 from src.pipeline.ocr_pipeline import TextDetectionOCRPipeline
 from src.recognition import (
@@ -158,6 +159,116 @@ class ClassicalAndEastDetectorTests(unittest.TestCase):
             for box in boxes
         ]
         self.assertEqual(lines_per_box, [1, 1, 1, 1])
+
+    def _draw_line(
+        self,
+        canvas: np.ndarray,
+        text: str,
+        origin: tuple[int, int],
+        scale: float = 0.5,
+        thickness: int = 1,
+    ) -> None:
+        cv2.putText(
+            canvas,
+            text,
+            origin,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            (20, 20, 20),
+            thickness,
+        )
+
+    def _build_matrix_code(self, module_size: int) -> np.ndarray:
+        modules = cv2.QRCodeEncoder.create().encode(
+            "https://example.com/invoice/0016100926"
+        )
+        enlarged = np.kron(modules, np.ones((module_size, module_size)))
+        return np.where(enlarged < 128, 20, 245).astype(np.uint8)
+
+    def test_proposal_detector_separates_lines_from_a_matrix_code(self) -> None:
+        for module_size in (3, 4):
+            with self.subTest(module_size=module_size):
+                code = self._build_matrix_code(module_size)
+                size = code.shape[0]
+                canvas = np.full((size + 80, size + 320, 3), 245, dtype=np.uint8)
+                canvas[40 : 40 + size, 40 : 40 + size] = code[..., None]
+                baselines = list(range(60, 30 + size, 24))
+                for baseline in baselines:
+                    self._draw_line(
+                        canvas, "PLEASE KEEP THIS COPY", (48 + size, baseline)
+                    )
+                ink = canvas[:, 41 + size :, 0] < 200
+                text_start = 41 + size + int(np.argmax(ink.any(axis=0)))
+
+                boxes = build_text_proposal_detector(min_letter_height=0).detect(canvas)
+
+                lines_per_box = [
+                    sum(box.y_min < baseline - 5 < box.y_max for baseline in baselines)
+                    for box in boxes
+                ]
+                self.assertEqual(lines_per_box, [1] * len(baselines))
+                for box in boxes:
+                    self.assertAlmostEqual(box.x_min, text_start, delta=2)
+
+    def test_proposal_detector_ignores_barcode_and_keeps_its_caption(self) -> None:
+        canvas = np.full((300, 520, 3), 245, dtype=np.uint8)
+        widths = np.random.default_rng(3).integers(2, 6, size=80)
+        edges = 60 + np.concatenate(([0], np.cumsum(widths)))
+        for start, end in zip(edges[:-1:2], edges[1::2], strict=True):
+            canvas[60:110, start:end] = 20
+        self._draw_line(canvas, "0016100926122328936", (110, 150))
+
+        for label, scene in (("dark bars", canvas), ("light bars", 255 - canvas)):
+            with self.subTest(polarity=label):
+                boxes = build_text_proposal_detector(min_letter_height=0).detect(scene)
+                self.assertEqual(len(boxes), 1)
+                self.assertTrue(boxes[0].y_min < 145 < boxes[0].y_max)
+
+    def test_proposal_detector_keeps_a_line_of_vertical_letters(self) -> None:
+        canvas = np.full((120, 520, 3), 245, dtype=np.uint8)
+        self._draw_line(canvas, "1111 1111 1111 IIII 1111", (30, 70), 1.0, 2)
+
+        for label, scene in (("dark text", canvas), ("light text", 255 - canvas)):
+            with self.subTest(polarity=label):
+                boxes = build_text_proposal_detector(min_letter_height=0).detect(scene)
+                self.assertEqual(len(boxes), 1)
+
+    def test_matrix_code_removal_skips_thin_frame_but_not_thin_letters(self) -> None:
+        code = self._build_matrix_code(3)[6:-6, 6:-6]
+        size = code.shape[0]
+        code_end = 40 + size
+        text_start = code_end + 10
+        scene = np.full((size + 80, size + 200), 245, dtype=np.uint8)
+        scene[40:code_end, 40:code_end] = code
+        scene[60:70, text_start : text_start + 2] = 170
+        scene[60:70, text_start + 5 : text_start + 80] = 170
+        framed_scene = scene.copy()
+        framed_scene[36 : code_end + 4, code_end + 2 : code_end + 4] = 60
+        framed_scene[36 : code_end + 4 : 4, code_end + 2 : code_end + 4] = 245
+        text_mask = np.zeros_like(scene)
+        text_mask[40:code_end, 40:text_start] = 255
+        text_mask[60:70, text_start : text_start + 80] = 255
+
+        scenes = {
+            "plain": scene,
+            "framed": framed_scene,
+            "framed light on dark": 255 - framed_scene,
+        }
+        for label, gray in scenes.items():
+            with self.subTest(scene=label):
+                cleaned = remove_matrix_codes(text_mask, gray)
+                self.assertFalse(cleaned[60:70, :text_start].any())
+                self.assertTrue(cleaned[60:70, text_start : text_start + 80].all())
+
+    def test_matrix_code_removal_keeps_large_heading(self) -> None:
+        gray = np.full((200, 900), 245, dtype=np.uint8)
+        self._draw_line(gray, "EEEE BBBB", (30, 140), 3.0, 14)
+        heading_mask = np.zeros_like(gray)
+        heading_mask[60:155, 20:700] = 255
+
+        cleaned = remove_matrix_codes(heading_mask, gray)
+
+        np.testing.assert_array_equal(cleaned, heading_mask)
 
     def test_morph_gradient_and_isodata_variants_find_text_lines(self) -> None:
         scene = self._build_text_scene()
