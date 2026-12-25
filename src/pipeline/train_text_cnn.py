@@ -10,12 +10,26 @@ from typing import Any
 import cv2
 import numpy as np
 
-from src.core.image_utils import crop_bounding_box, to_grayscale, validate_image
-from src.core.models import BoundingBox
-from src.detection.text_region_cnn import TextRegionCNN
-from src.evaluation.dataset import DatasetSample, ICDAR2015DatasetLoader
+from src.core.image_utils import (
+    compose_transforms,
+    crop_bounding_box,
+    map_detections_to_source_frame,
+    to_grayscale,
+    validate_image,
+)
+from src.core.interfaces import BasePreprocessor, BaseTextDetector
+from src.core.models import BoundingBox, RecognizedText
+from src.detection.classical import build_text_proposal_detector
+from src.detection.text_region_cnn import TextRegionCNN, crop_box_windows
+from src.evaluation.dataset import (
+    DatasetSample,
+    ICDAR2015DatasetLoader,
+    annotations_to_ground_truths,
+)
+from src.evaluation.metrics import merge_into_text_lines
 from src.pipeline.config_loader import load_merged_config
 from src.preprocessing.augmentation import DocumentAugmentor
+from src.preprocessing.presets import build_default_dip_preprocessors
 
 
 def _require_torch() -> tuple[Any, Any, Any]:
@@ -82,6 +96,40 @@ def compute_overlap_shares(box: BoundingBox, text_boxes: np.ndarray) -> np.ndarr
     )
     smaller_areas = np.maximum(np.minimum(box.area, text_areas), 1)
     return np.maximum(widths, 0) * np.maximum(heights, 0) / smaller_areas
+
+
+def stack_box_corners(boxes: list[BoundingBox]) -> np.ndarray:
+    return np.array(
+        [(box.x_min, box.y_min, box.x_max, box.y_max) for box in boxes],
+        dtype=np.float64,
+    ).reshape(-1, 4)
+
+
+def compute_line_fits(boxes: np.ndarray, lines: np.ndarray) -> np.ndarray:
+    if len(boxes) == 0 or len(lines) == 0:
+        return np.zeros(len(boxes), dtype=np.float64)
+    shared_widths = np.maximum(
+        np.minimum(boxes[:, None, 2], lines[None, :, 2])
+        - np.maximum(boxes[:, None, 0], lines[None, :, 0]),
+        0,
+    )
+    shared_heights = np.maximum(
+        np.minimum(boxes[:, None, 3], lines[None, :, 3])
+        - np.maximum(boxes[:, None, 1], lines[None, :, 1]),
+        0,
+    )
+    shared_areas = shared_widths * shared_heights
+    box_areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    clipped_line_areas = shared_widths * (lines[:, 3] - lines[:, 1])[None, :]
+    union_areas = box_areas[:, None] + clipped_line_areas - shared_areas
+    return (shared_areas / np.maximum(union_areas, 1.0)).max(axis=1)
+
+
+@dataclass(frozen=True)
+class MinedProposals:
+    boxes: list[BoundingBox]
+    windows: list[np.ndarray]
+    line_fits: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -153,6 +201,8 @@ class TrainingConfig:
     seed: int = 42
     device: str = "auto"
     augment_train: bool = True
+    proposal_sources: tuple[str, ...] = ()
+    proposal_min_line_fit: float = 0.5
 
     def __post_init__(self) -> None:
         if self.epochs <= 0:
@@ -191,6 +241,8 @@ class TrainingConfig:
             raise ValueError("num_workers must be >= 0")
         if self.io_workers <= 0:
             raise ValueError("io_workers must be > 0")
+        if not 0.0 < self.proposal_min_line_fit <= 1.0:
+            raise ValueError("proposal_min_line_fit must be in (0.0, 1.0]")
 
     @classmethod
     def from_config_dict(cls, config: dict[str, Any]) -> "TrainingConfig":
@@ -231,6 +283,8 @@ class TrainingConfig:
             seed=int(dataset_cfg.get("seed", 42)),
             device=str(training_cfg.get("device", "auto")),
             augment_train=bool(training_cfg.get("augment_train", True)),
+            proposal_sources=tuple(training_cfg.get("proposal_sources") or ()),
+            proposal_min_line_fit=float(training_cfg.get("proposal_min_line_fit", 0.5)),
         )
 
 
@@ -792,6 +846,91 @@ class TextPatchDatasetBuilder:
         return selected
 
 
+class ProposalPatchMiner:
+    def __init__(
+        self,
+        preprocessors: list[BasePreprocessor] | None = None,
+        proposal_detector: BaseTextDetector | None = None,
+        patch_size: tuple[int, int] = (32, 64),
+        roi_padding_px: int = 2,
+    ) -> None:
+        self._preprocessors = (
+            preprocessors
+            if preprocessors is not None
+            else build_default_dip_preprocessors()
+        )
+        self._proposal_detector = (
+            proposal_detector
+            if proposal_detector is not None
+            else build_text_proposal_detector()
+        )
+        self._patch_size = patch_size
+        self._roi_padding_px = roi_padding_px
+        self._patch_builder = TextPatchDatasetBuilder()
+
+    def mine_patches(
+        self, samples: list[DatasetSample], min_line_fit: float, io_workers: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        images = [np.empty((0, 1, *self._patch_size), dtype=np.uint8)]
+        labels = [np.empty((0,), dtype=np.int64)]
+        with ThreadPoolExecutor(max_workers=io_workers) as executor:
+            for mined in executor.map(self.mine_sample, samples):
+                for windows, line_fit in zip(
+                    mined.windows, mined.line_fits, strict=True
+                ):
+                    images.append(windows)
+                    labels.append(
+                        np.full(len(windows), line_fit >= min_line_fit, dtype=np.int64)
+                    )
+        return np.concatenate(images), np.concatenate(labels)
+
+    def mine_sample(self, sample: DatasetSample) -> MinedProposals:
+        image = cv2.imread(str(sample.image_path))
+        if image is None:
+            return MinedProposals([], [], np.empty((0,), dtype=np.float64))
+        preprocessed, transform = self._preprocess(image)
+        gray = to_grayscale(preprocessed)
+        frame_size = (image.shape[1], image.shape[0])
+        source_boxes: list[BoundingBox] = []
+        windows: list[np.ndarray] = []
+        for box in self._proposal_detector.detect(preprocessed):
+            box_windows = crop_box_windows(
+                gray, box, self._patch_size, self._roi_padding_px
+            )
+            mapped = map_detections_to_source_frame(
+                [RecognizedText(box=box, text="", confidence=1.0)],
+                transform,
+                frame_size,
+            )
+            if not box_windows or not mapped:
+                continue
+            source_boxes.append(mapped[0].box)
+            windows.append(
+                np.stack(
+                    [
+                        self._patch_builder.prepare_patch_uint8(
+                            window, self._patch_size
+                        )
+                        for window in box_windows
+                    ]
+                )
+            )
+        lines = merge_into_text_lines(annotations_to_ground_truths(sample.annotations))
+        line_fits = compute_line_fits(
+            stack_box_corners(source_boxes),
+            stack_box_corners([line.box for line in lines]),
+        )
+        return MinedProposals(source_boxes, windows, line_fits)
+
+    def _preprocess(self, image: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        current = image
+        transform: np.ndarray | None = None
+        for step in self._preprocessors:
+            current, step_transform = step.process_with_transform(current)
+            transform = compose_transforms(transform, step_transform)
+        return current, transform
+
+
 def save_history_csv(history: list[EpochMetrics], output_path: Path) -> Path:
     csv_path = Path(output_path)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -866,11 +1005,20 @@ class TextRegionCNNTrainer:
         config: TrainingConfig | None = None,
         model: TextRegionCNN | None = None,
         patch_builder: TextPatchDatasetBuilder | None = None,
+        proposal_miner: ProposalPatchMiner | None = None,
     ) -> None:
         self._config = config if config is not None else TrainingConfig()
         self._model = model
         self._patch_builder = (
             patch_builder if patch_builder is not None else TextPatchDatasetBuilder()
+        )
+        self._proposal_miner = (
+            proposal_miner
+            if proposal_miner is not None
+            else ProposalPatchMiner(
+                patch_size=self._config.patch_size,
+                roi_padding_px=self._config.roi_padding_px,
+            )
         )
 
     def train(
@@ -946,6 +1094,13 @@ class TextRegionCNNTrainer:
                 progress_label="val",
                 adaptive_negatives=self._config.adaptive_negatives,
             )
+        )
+
+        train_images, train_labels = self._add_proposal_patches(
+            train_images, train_labels, train_samples, "train"
+        )
+        val_images, val_labels = self._add_proposal_patches(
+            val_images, val_labels, val_samples, "val"
         )
 
         train_loader = self._build_uint8_loader(
@@ -1208,6 +1363,35 @@ class TextRegionCNNTrainer:
             total_patches=int(len(test_labels)),
             positive_patches=pos_count,
             negative_patches=neg_count,
+        )
+
+    def _add_proposal_patches(
+        self,
+        images: np.ndarray,
+        labels: np.ndarray,
+        samples: list[DatasetSample],
+        split: str,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        selected = [
+            sample
+            for sample in samples
+            if sample.source in self._config.proposal_sources
+        ]
+        if not selected:
+            return images, labels
+        mined_images, mined_labels = self._proposal_miner.mine_patches(
+            selected, self._config.proposal_min_line_fit, self._config.io_workers
+        )
+        positive_count = int(mined_labels.sum())
+        print(
+            f"[{split}-proposals] {len(mined_labels)} patches "
+            f"(pos={positive_count}, neg={len(mined_labels) - positive_count}) "
+            f"from {len(selected)} images",
+            flush=True,
+        )
+        return (
+            np.concatenate((images, mined_images)),
+            np.concatenate((labels, mined_labels)),
         )
 
     def _compute_class_weights_tensor(

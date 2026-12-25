@@ -4,25 +4,30 @@ import io
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 import cv2
 import numpy as np
 
+from src.core.interfaces import BaseTextDetector
 from src.core.models import BoundingBox
 from src.evaluation.dataset import DatasetSample, TextAnnotation
 from src.pipeline.config_loader import deep_merge_dicts, load_merged_config
 from src.pipeline.train_text_cnn import (
     EpochMetrics,
+    ProposalPatchMiner,
     TextPatchDatasetBuilder,
     TextRegionCNNTrainer,
     TrainingConfig,
+    compute_line_fits,
     compute_overlap_shares,
     load_dataset_splits_from_config,
     plot_training_history,
     save_history_csv,
 )
+from src.preprocessing.geometry import ResizeLongSidePreprocessor
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 HAS_MATPLOTLIB = importlib.util.find_spec("matplotlib") is not None
@@ -503,6 +508,142 @@ class PatchExtractionAndArtifactTests(unittest.TestCase):
             )
             self.assertTrue(plot_path.is_file())
             self.assertGreater(plot_path.stat().st_size, 0)
+
+
+class _FixedBoxDetector(BaseTextDetector):
+    def __init__(self, boxes: list[BoundingBox]) -> None:
+        self._boxes = boxes
+
+    @property
+    def name(self) -> str:
+        return "fixed_boxes"
+
+    def detect(self, image: np.ndarray) -> list[BoundingBox]:
+        return list(self._boxes)
+
+
+class _RecordingMiner:
+    def __init__(self) -> None:
+        self.mined_sources: list[list[str]] = []
+
+    def mine_patches(
+        self, samples: list[DatasetSample], min_line_fit: float, io_workers: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self.mined_sources.append([sample.source for sample in samples])
+        return (
+            np.zeros((3, 1, 32, 64), dtype=np.uint8),
+            np.array([0, 0, 1], dtype=np.int64),
+        )
+
+
+class ProposalPatchMinerTests(unittest.TestCase):
+    def test_line_fit_accepts_partial_lines_and_rejects_blocks_and_background(
+        self,
+    ) -> None:
+        lines = np.array([[0, 0, 200, 20], [0, 22, 200, 42]])
+        boxes = np.array(
+            [[0, 0, 100, 20], [0, 0, 200, 42], [0, 100, 50, 120], [0, 0, 400, 20]]
+        )
+
+        fits = compute_line_fits(boxes, lines)
+
+        np.testing.assert_allclose(fits, [1.0, 200 * 20 / (200 * 42), 0.0, 0.5])
+
+    def test_line_fit_without_text_lines_is_zero(self) -> None:
+        fits = compute_line_fits(np.array([[0, 0, 10, 10]]), np.empty((0, 4)))
+
+        np.testing.assert_array_equal(fits, [0.0])
+
+    def test_miner_labels_detector_proposals_against_text_lines(self) -> None:
+        text_box = BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60)
+        background_box = BoundingBox(x_min=150, y_min=80, x_max=220, y_max=110)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sample = _write_synthetic_sample(
+                Path(tmp_dir), "doc_01", "HCMUTE", text_box
+            )
+            miner = ProposalPatchMiner(
+                preprocessors=[],
+                proposal_detector=_FixedBoxDetector([text_box, background_box]),
+            )
+            images, labels = miner.mine_patches(
+                [sample], min_line_fit=0.5, io_workers=2
+            )
+
+        self.assertEqual(labels.tolist(), [1, 0])
+        self.assertEqual(images.shape, (2, 1, 32, 64))
+        self.assertEqual(images.dtype, np.uint8)
+
+    def test_miner_compares_proposals_in_the_source_frame(self) -> None:
+        text_box = BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60)
+        enlarged_box = BoundingBox(x_min=40, y_min=50, x_max=260, y_max=120)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sample = _write_synthetic_sample(
+                Path(tmp_dir), "doc_01", "HCMUTE", text_box
+            )
+            miner = ProposalPatchMiner(
+                preprocessors=[ResizeLongSidePreprocessor(480, min_long_side=480)],
+                proposal_detector=_FixedBoxDetector([enlarged_box]),
+            )
+            mined = miner.mine_sample(sample)
+
+        self.assertEqual(len(mined.boxes), 1)
+        self.assertAlmostEqual(float(mined.line_fits[0]), 1.0, places=6)
+
+    def test_miner_skips_unreadable_images(self) -> None:
+        box = BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sample = _write_synthetic_sample(Path(tmp_dir), "doc_01", "TEXT", box)
+            sample.image_path.unlink()
+            miner = ProposalPatchMiner(
+                preprocessors=[], proposal_detector=_FixedBoxDetector([box])
+            )
+            images, labels = miner.mine_patches(
+                [sample], min_line_fit=0.5, io_workers=1
+            )
+
+        self.assertEqual(images.shape, (0, 1, 32, 64))
+        self.assertEqual(labels.shape, (0,))
+
+    def test_training_config_reads_and_validates_proposal_settings(self) -> None:
+        config = TrainingConfig.from_config_dict(
+            {"training": {"proposal_sources": ["funsd"], "proposal_min_line_fit": 0.6}}
+        )
+
+        self.assertEqual(config.proposal_sources, ("funsd",))
+        self.assertEqual(config.proposal_min_line_fit, 0.6)
+        with self.assertRaises(ValueError):
+            TrainingConfig(proposal_min_line_fit=0.0)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
+    def test_trainer_mines_only_the_configured_sources(self) -> None:
+        box = BoundingBox(x_min=20, y_min=25, x_max=120, y_max=60)
+        miner = _RecordingMiner()
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            scene = _write_synthetic_sample(root, "scene", "TEXT", box)
+            form = replace(
+                _write_synthetic_sample(root, "form", "TEXT", box), source="funsd"
+            )
+            trainer = TextRegionCNNTrainer(
+                config=TrainingConfig(
+                    epochs=1,
+                    batch_size=2,
+                    negatives_per_image=0,
+                    hard_negatives_per_image=0,
+                    device="cpu",
+                    proposal_sources=("funsd",),
+                ),
+                proposal_miner=miner,
+            )
+            with (
+                patch("src.pipeline.train_text_cnn.plot_training_history"),
+                redirect_stdout(output),
+            ):
+                trainer.train([scene, form], [form], root / "outputs")
+
+        self.assertEqual(miner.mined_sources, [["funsd"], ["funsd"]])
+        self.assertIn("[train-proposals] 3 patches (pos=1, neg=2)", output.getvalue())
 
 
 class TextRegionCNNTrainerTests(unittest.TestCase):

@@ -26,6 +26,32 @@ def _require_torch() -> None:
         )
 
 
+def crop_box_windows(
+    gray: np.ndarray,
+    box: BoundingBox,
+    patch_size: tuple[int, int],
+    roi_padding_px: int,
+) -> list[np.ndarray]:
+    roi = crop_bounding_box(gray, box, padding=roi_padding_px)
+    if roi is None:
+        return []
+    roi_height, roi_width = roi.shape[:2]
+    aspect_ratio = box.width / float(max(1, box.height))
+    if aspect_ratio <= 3.5 or roi_width <= roi_height * 3:
+        return [roi]
+
+    window_width = min(roi_width, max(int(round(roi_height * 2.5)), patch_size[1]))
+    if window_width >= roi_width:
+        return [roi]
+
+    stride = max(1.0, window_width * 0.6)
+    num_windows = min(5, max(2, int(np.ceil((roi_width - window_width) / stride)) + 1))
+    starts = np.linspace(0, roi_width - window_width, num=num_windows, dtype=int)
+    return [
+        roi[:, start : start + window_width] for start in dict.fromkeys(starts.tolist())
+    ]
+
+
 class TextRegionCNN(_ModuleBase):
     def __init__(
         self,
@@ -170,30 +196,11 @@ class HybridCNNTextDetector(BaseTextDetector):
         gray: np.ndarray,
         box: BoundingBox,
     ) -> list[np.ndarray]:
-        roi = crop_bounding_box(gray, box, padding=self._roi_padding_px)
-        if roi is None:
-            return []
-        roi_height, roi_width = roi.shape[:2]
-        aspect_ratio = box.width / float(max(1, box.height))
-        if aspect_ratio <= 3.5 or roi_width <= roi_height * 3:
-            return [self._prepare_patch(roi)]
-
-        target_height, target_width = self._patch_size
-        window_width = min(roi_width, max(int(round(roi_height * 2.5)), target_width))
-        if window_width >= roi_width:
-            return [self._prepare_patch(roi)]
-
-        stride = max(1.0, window_width * 0.6)
-        num_windows = min(
-            5, max(2, int(np.ceil((roi_width - window_width) / stride)) + 1)
-        )
-        starts = np.linspace(0, roi_width - window_width, num=num_windows, dtype=int)
-        seen_starts: list[int] = []
-        for start_x in starts.tolist():
-            if start_x not in seen_starts:
-                seen_starts.append(start_x)
         return [
-            self._prepare_patch(roi[:, sx : sx + window_width]) for sx in seen_starts
+            self._prepare_patch(window)
+            for window in crop_box_windows(
+                gray, box, self._patch_size, self._roi_padding_px
+            )
         ]
 
     def _prepare_patch(self, roi: np.ndarray) -> np.ndarray:

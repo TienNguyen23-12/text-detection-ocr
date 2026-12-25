@@ -67,3 +67,5 @@ training:
   negatives_per_image: 6
   hard_negatives_per_image: 4
   patch_shard_size: 2000
+  proposal_sources: [funsd, sroie2019, cord]
+  proposal_min_line_fit: 0.5
