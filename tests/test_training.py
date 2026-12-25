@@ -1,12 +1,13 @@
 import csv
 import importlib.util
 import io
+import random
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -20,6 +21,7 @@ from src.pipeline.train_text_cnn import (
     ProposalLabelRule,
     ProposalPatches,
     ProposalPatchMiner,
+    RandomDocumentDegrader,
     TextPatchDatasetBuilder,
     TextRegionCNNTrainer,
     TrainingConfig,
@@ -30,6 +32,7 @@ from src.pipeline.train_text_cnn import (
     plot_training_history,
     save_history_csv,
 )
+from src.preprocessing.augmentation import DocumentAugmentor
 from src.preprocessing.geometry import ResizeLongSidePreprocessor
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
@@ -528,14 +531,18 @@ class _FixedBoxDetector(BaseTextDetector):
 class _RecordingMiner:
     def __init__(self) -> None:
         self.mined_sources: list[list[str]] = []
+        self.degraded_copies: list[int] = []
 
     def mine_patches(
         self,
         samples: list[DatasetSample],
         label_rule: ProposalLabelRule,
         io_workers: int,
+        degraded_copies: int = 0,
+        seed: int = 0,
     ) -> ProposalPatches:
         self.mined_sources.append([sample.source for sample in samples])
+        self.degraded_copies.append(degraded_copies)
         return ProposalPatches(
             images=np.zeros((3, 1, 32, 64), dtype=np.uint8),
             labels=np.array([0, 0, 1], dtype=np.int64),
@@ -613,6 +620,64 @@ class ProposalPatchMinerTests(unittest.TestCase):
 
         self.assertEqual(patches.labels.tolist(), [1])
 
+    def test_miner_adds_degraded_copies_as_their_own_source(self) -> None:
+        text_box = BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60)
+        background_box = BoundingBox(x_min=150, y_min=80, x_max=220, y_max=110)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            form = replace(
+                _write_synthetic_sample(Path(tmp_dir), "doc_01", "HCMUTE", text_box),
+                source="funsd",
+            )
+            receipt = replace(form, source="sroie2019")
+            miner = ProposalPatchMiner(
+                preprocessors=[],
+                proposal_detector=_FixedBoxDetector([text_box, background_box]),
+            )
+            patches, repeated_patches = (
+                miner.mine_patches(
+                    [form, receipt],
+                    ProposalLabelRule(text_only_sources=("sroie2019",)),
+                    io_workers=2,
+                    degraded_copies=2,
+                    seed=7,
+                )
+                for _ in range(2)
+            )
+
+        self.assertEqual(patches.labels.tolist(), [1, 0, 1] * 3)
+        self.assertEqual(
+            patches.sources.tolist(),
+            ["funsd", "funsd", "sroie2019"]
+            + ["funsd-degraded", "funsd-degraded", "sroie2019-degraded"] * 2,
+        )
+        self.assertFalse(np.array_equal(patches.images[0], patches.images[3]))
+        np.testing.assert_array_equal(patches.images, repeated_patches.images)
+
+    def test_degrader_draws_every_kind_and_keeps_the_image_geometry(self) -> None:
+        image = np.full((60, 90, 3), 200, dtype=np.uint8)
+        cv2.putText(image, "TEXT", (8, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (20,) * 3, 2)
+        augmentor = Mock(wraps=DocumentAugmentor())
+        degrader = RandomDocumentDegrader(augmentor)
+
+        degraded_images = [
+            degrader.degrade(image, random.Random(seed)) for seed in range(40)
+        ]
+
+        for degraded in degraded_images:
+            self.assertEqual(degraded.shape, image.shape)
+            self.assertEqual(degraded.dtype, np.uint8)
+            self.assertFalse(np.array_equal(degraded, image))
+        self.assertEqual(
+            {call[0] for call in augmentor.method_calls},
+            {
+                "add_salt_pepper_noise",
+                "add_gaussian_noise",
+                "add_motion_blur",
+                "adjust_brightness_contrast",
+                "add_uneven_illumination",
+            },
+        )
+
     def test_sampling_weights_balance_classes_then_sources(self) -> None:
         labels = np.array([1, 1, 1, 1, 0, 0, 0])
         sources = np.array(
@@ -660,6 +725,7 @@ class ProposalPatchMinerTests(unittest.TestCase):
                     "proposal_min_line_fit": 0.6,
                     "proposal_max_background_fit": 0.2,
                     "proposal_text_only_sources": ["sroie2019"],
+                    "proposal_degraded_copies": 2,
                     "document_epochs": 3,
                     "document_learning_rate": 0.0002,
                 }
@@ -675,12 +741,15 @@ class ProposalPatchMinerTests(unittest.TestCase):
                 text_only_sources=("sroie2019",),
             ),
         )
+        self.assertEqual(config.proposal_degraded_copies, 2)
         self.assertEqual(config.document_epochs, 3)
         self.assertEqual(config.document_learning_rate, 0.0002)
         with self.assertRaises(ValueError):
             TrainingConfig(proposal_min_line_fit=0.0)
         with self.assertRaises(ValueError):
             TrainingConfig(proposal_min_line_fit=0.5, proposal_max_background_fit=0.5)
+        with self.assertRaises(ValueError):
+            TrainingConfig(proposal_degraded_copies=-1)
         with self.assertRaises(ValueError):
             TrainingConfig(document_epochs=-1)
         with self.assertRaises(ValueError):
@@ -705,6 +774,7 @@ class ProposalPatchMinerTests(unittest.TestCase):
                     hard_negatives_per_image=0,
                     device="cpu",
                     proposal_sources=("funsd",),
+                    proposal_degraded_copies=2,
                 ),
                 proposal_miner=miner,
             )
@@ -715,6 +785,7 @@ class ProposalPatchMinerTests(unittest.TestCase):
                 trainer.train([scene, form], [form], root / "outputs")
 
         self.assertEqual(miner.mined_sources, [["funsd"], ["funsd"]])
+        self.assertEqual(miner.degraded_copies, [2, 0])
         self.assertIn("[train-proposals] 3 patches (pos=1, neg=2)", output.getvalue())
 
     @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")

@@ -2,6 +2,7 @@ import argparse
 import csv
 import json
 import random
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -238,6 +239,7 @@ class TrainingConfig:
     proposal_min_line_fit: float = 0.5
     proposal_max_background_fit: float = 0.3
     proposal_text_only_sources: tuple[str, ...] = ()
+    proposal_degraded_copies: int = 0
     document_epochs: int = 0
     document_learning_rate: float = 3e-4
 
@@ -284,6 +286,8 @@ class TrainingConfig:
             raise ValueError(
                 "proposal_max_background_fit must be in [0.0, proposal_min_line_fit)"
             )
+        if self.proposal_degraded_copies < 0:
+            raise ValueError("proposal_degraded_copies must be >= 0")
         if self.document_epochs < 0:
             raise ValueError("document_epochs must be >= 0")
         if self.document_learning_rate <= 0.0:
@@ -343,6 +347,9 @@ class TrainingConfig:
             ),
             proposal_text_only_sources=tuple(
                 training_cfg.get("proposal_text_only_sources") or ()
+            ),
+            proposal_degraded_copies=int(
+                training_cfg.get("proposal_degraded_copies", 0)
             ),
             document_epochs=int(training_cfg.get("document_epochs", 0)),
             document_learning_rate=float(
@@ -909,6 +916,54 @@ class TextPatchDatasetBuilder:
         return selected
 
 
+class RandomDocumentDegrader:
+    def __init__(self, augmentor: DocumentAugmentor | None = None) -> None:
+        self._augmentor = augmentor if augmentor is not None else DocumentAugmentor()
+        self._degradations: tuple[
+            Callable[[np.ndarray, random.Random], np.ndarray], ...
+        ] = (
+            self._add_salt_pepper_noise,
+            self._add_gaussian_noise,
+            self._add_motion_blur,
+            self._reduce_light,
+            self._add_uneven_illumination,
+        )
+
+    def degrade(self, image: np.ndarray, rng: random.Random) -> np.ndarray:
+        return rng.choice(self._degradations)(image, rng)
+
+    def _add_salt_pepper_noise(
+        self, image: np.ndarray, rng: random.Random
+    ) -> np.ndarray:
+        return self._augmentor.add_salt_pepper_noise(
+            image, amount=rng.uniform(0.01, 0.04), seed=rng.getrandbits(32)
+        )
+
+    def _add_gaussian_noise(self, image: np.ndarray, rng: random.Random) -> np.ndarray:
+        return self._augmentor.add_gaussian_noise(
+            image, sigma=rng.uniform(8.0, 25.0), seed=rng.getrandbits(32)
+        )
+
+    def _add_motion_blur(self, image: np.ndarray, rng: random.Random) -> np.ndarray:
+        return self._augmentor.add_motion_blur(
+            image,
+            kernel_size=rng.choice((3, 5, 7, 9)),
+            angle_deg=rng.uniform(-90.0, 90.0),
+        )
+
+    def _reduce_light(self, image: np.ndarray, rng: random.Random) -> np.ndarray:
+        return self._augmentor.adjust_brightness_contrast(
+            image, alpha=rng.uniform(0.5, 0.85), beta=rng.uniform(-30.0, 0.0)
+        )
+
+    def _add_uneven_illumination(
+        self, image: np.ndarray, rng: random.Random
+    ) -> np.ndarray:
+        return self._augmentor.add_uneven_illumination(
+            image, strength=rng.uniform(0.3, 0.7)
+        )
+
+
 class ProposalPatchMiner:
     def __init__(
         self,
@@ -916,6 +971,7 @@ class ProposalPatchMiner:
         proposal_detector: BaseTextDetector | None = None,
         patch_size: tuple[int, int] = (32, 64),
         roi_padding_px: int = 2,
+        degrader: RandomDocumentDegrader | None = None,
     ) -> None:
         self._preprocessors = (
             preprocessors
@@ -929,6 +985,7 @@ class ProposalPatchMiner:
         )
         self._patch_size = patch_size
         self._roi_padding_px = roi_padding_px
+        self._degrader = degrader if degrader is not None else RandomDocumentDegrader()
         self._patch_builder = TextPatchDatasetBuilder()
 
     def mine_patches(
@@ -936,13 +993,30 @@ class ProposalPatchMiner:
         samples: list[DatasetSample],
         label_rule: ProposalLabelRule,
         io_workers: int,
+        degraded_copies: int = 0,
+        seed: int = 0,
     ) -> ProposalPatches:
         images = [np.empty((0, 1, *self._patch_size), dtype=np.uint8)]
         labels: list[int] = []
         sources: list[str] = []
+        mined_from = samples * (1 + degraded_copies)
+        degradation_seeds = [None] * len(samples) + [
+            f"{seed}:{copy}:{sample.image_path.name}"
+            for copy in range(degraded_copies)
+            for sample in samples
+        ]
         with ThreadPoolExecutor(max_workers=io_workers) as executor:
-            mined_samples = executor.map(self.mine_sample, samples)
-            for sample, mined in zip(samples, mined_samples, strict=True):
+            mined_samples = executor.map(
+                self.mine_sample, mined_from, degradation_seeds
+            )
+            for sample, degradation_seed, mined in zip(
+                mined_from, degradation_seeds, mined_samples, strict=True
+            ):
+                patch_source = (
+                    sample.source
+                    if degradation_seed is None
+                    else f"{sample.source}-degraded"
+                )
                 for windows, line_fit in zip(
                     mined.windows, mined.line_fits, strict=True
                 ):
@@ -951,17 +1025,21 @@ class ProposalPatchMiner:
                         continue
                     images.append(windows)
                     labels.extend([label] * len(windows))
-                    sources.extend([sample.source] * len(windows))
+                    sources.extend([patch_source] * len(windows))
         return ProposalPatches(
             images=np.concatenate(images),
             labels=np.array(labels, dtype=np.int64),
             sources=np.array(sources, dtype=np.str_),
         )
 
-    def mine_sample(self, sample: DatasetSample) -> MinedProposals:
+    def mine_sample(
+        self, sample: DatasetSample, degradation_seed: str | None = None
+    ) -> MinedProposals:
         image = cv2.imread(str(sample.image_path))
         if image is None:
             return MinedProposals([], [], np.empty((0,), dtype=np.float64))
+        if degradation_seed is not None:
+            image = self._degrader.degrade(image, random.Random(degradation_seed))
         preprocessed, transform = self._preprocess(image)
         gray = to_grayscale(preprocessed)
         frame_size = (image.shape[1], image.shape[0])
@@ -1170,7 +1248,11 @@ class TextRegionCNNTrainer:
             )
         )
 
-        train_proposals = self._mine_proposals(train_samples, "train")
+        train_proposals = self._mine_proposals(
+            train_samples,
+            "train",
+            degraded_copies=self._config.proposal_degraded_copies,
+        )
         val_proposals = self._mine_proposals(val_samples, "val")
         if train_proposals is not None:
             train_images = np.concatenate((train_images, train_proposals.images))
@@ -1542,7 +1624,7 @@ class TextRegionCNNTrainer:
         )
 
     def _mine_proposals(
-        self, samples: list[DatasetSample], split: str
+        self, samples: list[DatasetSample], split: str, degraded_copies: int = 0
     ) -> ProposalPatches | None:
         selected = [
             sample
@@ -1552,7 +1634,11 @@ class TextRegionCNNTrainer:
         if not selected:
             return None
         proposals = self._proposal_miner.mine_patches(
-            selected, self._config.proposal_label_rule, self._config.io_workers
+            selected,
+            self._config.proposal_label_rule,
+            self._config.io_workers,
+            degraded_copies=degraded_copies,
+            seed=self._config.seed,
         )
         positive_count = int(proposals.labels.sum())
         print(
