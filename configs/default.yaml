@@ -69,3 +69,7 @@ training:
   patch_shard_size: 2000
   proposal_sources: [funsd, sroie2019, cord]
   proposal_min_line_fit: 0.5
+  proposal_max_background_fit: 0.3
+  proposal_text_only_sources: [sroie2019]
+  document_epochs: 4
+  document_learning_rate: 0.0003

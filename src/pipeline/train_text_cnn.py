@@ -133,6 +133,39 @@ class MinedProposals:
 
 
 @dataclass(frozen=True)
+class ProposalLabelRule:
+    min_line_fit: float = 0.5
+    max_background_fit: float = 0.3
+    text_only_sources: tuple[str, ...] = ()
+
+    def label_of(self, line_fit: float, source: str) -> int | None:
+        if line_fit >= self.min_line_fit:
+            return 1
+        if line_fit > self.max_background_fit or source in self.text_only_sources:
+            return None
+        return 0
+
+
+@dataclass(frozen=True)
+class ProposalPatches:
+    images: np.ndarray
+    labels: np.ndarray
+    sources: np.ndarray
+
+
+def compute_balanced_sampling_weights(
+    labels: np.ndarray, sources: np.ndarray
+) -> np.ndarray:
+    weights = np.zeros(len(labels), dtype=np.float64)
+    for label in np.unique(labels):
+        label_sources = np.unique(sources[labels == label])
+        for source in label_sources:
+            group = (labels == label) & (sources == source)
+            weights[group] = 1.0 / (len(label_sources) * group.sum())
+    return weights
+
+
+@dataclass(frozen=True)
 class PatchSample:
     image: np.ndarray
     label: int
@@ -203,6 +236,10 @@ class TrainingConfig:
     augment_train: bool = True
     proposal_sources: tuple[str, ...] = ()
     proposal_min_line_fit: float = 0.5
+    proposal_max_background_fit: float = 0.3
+    proposal_text_only_sources: tuple[str, ...] = ()
+    document_epochs: int = 0
+    document_learning_rate: float = 3e-4
 
     def __post_init__(self) -> None:
         if self.epochs <= 0:
@@ -243,6 +280,22 @@ class TrainingConfig:
             raise ValueError("io_workers must be > 0")
         if not 0.0 < self.proposal_min_line_fit <= 1.0:
             raise ValueError("proposal_min_line_fit must be in (0.0, 1.0]")
+        if not 0.0 <= self.proposal_max_background_fit < self.proposal_min_line_fit:
+            raise ValueError(
+                "proposal_max_background_fit must be in [0.0, proposal_min_line_fit)"
+            )
+        if self.document_epochs < 0:
+            raise ValueError("document_epochs must be >= 0")
+        if self.document_learning_rate <= 0.0:
+            raise ValueError("document_learning_rate must be > 0")
+
+    @property
+    def proposal_label_rule(self) -> ProposalLabelRule:
+        return ProposalLabelRule(
+            min_line_fit=self.proposal_min_line_fit,
+            max_background_fit=self.proposal_max_background_fit,
+            text_only_sources=self.proposal_text_only_sources,
+        )
 
     @classmethod
     def from_config_dict(cls, config: dict[str, Any]) -> "TrainingConfig":
@@ -285,6 +338,16 @@ class TrainingConfig:
             augment_train=bool(training_cfg.get("augment_train", True)),
             proposal_sources=tuple(training_cfg.get("proposal_sources") or ()),
             proposal_min_line_fit=float(training_cfg.get("proposal_min_line_fit", 0.5)),
+            proposal_max_background_fit=float(
+                training_cfg.get("proposal_max_background_fit", 0.3)
+            ),
+            proposal_text_only_sources=tuple(
+                training_cfg.get("proposal_text_only_sources") or ()
+            ),
+            document_epochs=int(training_cfg.get("document_epochs", 0)),
+            document_learning_rate=float(
+                training_cfg.get("document_learning_rate", 3e-4)
+            ),
         )
 
 
@@ -869,20 +932,31 @@ class ProposalPatchMiner:
         self._patch_builder = TextPatchDatasetBuilder()
 
     def mine_patches(
-        self, samples: list[DatasetSample], min_line_fit: float, io_workers: int
-    ) -> tuple[np.ndarray, np.ndarray]:
+        self,
+        samples: list[DatasetSample],
+        label_rule: ProposalLabelRule,
+        io_workers: int,
+    ) -> ProposalPatches:
         images = [np.empty((0, 1, *self._patch_size), dtype=np.uint8)]
-        labels = [np.empty((0,), dtype=np.int64)]
+        labels: list[int] = []
+        sources: list[str] = []
         with ThreadPoolExecutor(max_workers=io_workers) as executor:
-            for mined in executor.map(self.mine_sample, samples):
+            mined_samples = executor.map(self.mine_sample, samples)
+            for sample, mined in zip(samples, mined_samples, strict=True):
                 for windows, line_fit in zip(
                     mined.windows, mined.line_fits, strict=True
                 ):
+                    label = label_rule.label_of(float(line_fit), sample.source)
+                    if label is None:
+                        continue
                     images.append(windows)
-                    labels.append(
-                        np.full(len(windows), line_fit >= min_line_fit, dtype=np.int64)
-                    )
-        return np.concatenate(images), np.concatenate(labels)
+                    labels.extend([label] * len(windows))
+                    sources.extend([sample.source] * len(windows))
+        return ProposalPatches(
+            images=np.concatenate(images),
+            labels=np.array(labels, dtype=np.int64),
+            sources=np.array(sources, dtype=np.str_),
+        )
 
     def mine_sample(self, sample: DatasetSample) -> MinedProposals:
         image = cv2.imread(str(sample.image_path))
@@ -1096,12 +1170,14 @@ class TextRegionCNNTrainer:
             )
         )
 
-        train_images, train_labels = self._add_proposal_patches(
-            train_images, train_labels, train_samples, "train"
-        )
-        val_images, val_labels = self._add_proposal_patches(
-            val_images, val_labels, val_samples, "val"
-        )
+        train_proposals = self._mine_proposals(train_samples, "train")
+        val_proposals = self._mine_proposals(val_samples, "val")
+        if train_proposals is not None:
+            train_images = np.concatenate((train_images, train_proposals.images))
+            train_labels = np.concatenate((train_labels, train_proposals.labels))
+        if val_proposals is not None:
+            val_images = np.concatenate((val_images, val_proposals.images))
+            val_labels = np.concatenate((val_labels, val_proposals.labels))
 
         train_loader = self._build_uint8_loader(
             images_u8=train_images,
@@ -1184,47 +1260,26 @@ class TextRegionCNNTrainer:
         )
 
         history: list[EpochMetrics] = []
-        best_val_acc = -1.0
         best_val_loss = float("inf")
-        best_val_f1 = 0.0
         saved_best_loss = float("inf")
         saved_best_acc = -1.0
         epochs_without_improvement = 0
-        best_epoch = 0
 
         for epoch in range(1, self._config.epochs + 1):
-            current_lr = float(optimizer.param_groups[0]["lr"])
-            train_loss, train_acc, _, _, _ = self._run_epoch(
-                train_model, train_loader, criterion, optimizer, device, torch
+            metrics = self._train_and_validate_epoch(
+                epoch=epoch,
+                model=train_model,
+                train_loader=train_loader,
+                val_loader=val_loader,
+                criterion=criterion,
+                optimizer=optimizer,
+                device=device,
+                torch_mod=torch,
             )
-            if val_loader is not None:
-                val_loss, val_acc, _, _, val_f1 = self._run_epoch(
-                    train_model, val_loader, criterion, None, device, torch
-                )
-            else:
-                val_loss, val_acc, val_f1 = train_loss, train_acc, 0.0
-
+            val_loss, val_acc = metrics.val_loss, metrics.val_accuracy
             if scheduler is not None:
                 scheduler.step(val_loss)
-
-            history.append(
-                EpochMetrics(
-                    epoch=epoch,
-                    train_loss=train_loss,
-                    train_accuracy=train_acc,
-                    val_loss=val_loss,
-                    val_accuracy=val_acc,
-                    val_f1=val_f1,
-                    learning_rate=current_lr,
-                )
-            )
-            print(
-                f"Epoch {epoch:02d}/{self._config.epochs:02d} | "
-                f"lr={current_lr:.6f} | "
-                f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} | "
-                f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} val_f1={val_f1:.4f}",
-                flush=True,
-            )
+            history.append(metrics)
 
             should_save = (
                 val_loss < saved_best_loss - 1e-6
@@ -1234,20 +1289,8 @@ class TextRegionCNNTrainer:
             if should_save or epoch == 1:
                 saved_best_loss = min(saved_best_loss, val_loss)
                 saved_best_acc = max(saved_best_acc, val_acc)
-                best_val_acc = val_acc
-                best_val_f1 = val_f1
-                best_epoch = epoch
-                torch.save(
-                    {
-                        "model_state_dict": base_model.state_dict(),
-                        "epoch": epoch,
-                        "val_accuracy": val_acc,
-                        "val_loss": val_loss,
-                        "val_f1": val_f1,
-                        "patch_size": list(self._config.patch_size),
-                    },
-                    weights_path,
-                )
+                best_metrics = metrics
+                self._save_checkpoint(base_model, metrics, weights_path, torch)
 
             if val_loss < best_val_loss - 1e-6:
                 best_val_loss = val_loss
@@ -1262,22 +1305,155 @@ class TextRegionCNNTrainer:
                     print(
                         f"[train] Early stopping at epoch {epoch} "
                         f"(best_val_loss={best_val_loss:.4f}, "
-                        f"best_epoch={best_epoch})",
+                        f"best_epoch={best_metrics.epoch})",
                         flush=True,
                     )
                     break
 
+        if (
+            self._config.document_epochs > 0
+            and train_proposals is not None
+            and len(train_proposals.labels) > 0
+        ):
+            checkpoint = torch.load(
+                weights_path, map_location=device, weights_only=True
+            )
+            base_model.load_state_dict(checkpoint["model_state_dict"])
+            history.extend(
+                self._fine_tune_on_documents(
+                    model=train_model,
+                    proposals=train_proposals,
+                    val_loader=val_loader,
+                    first_epoch=len(history) + 1,
+                    device=device,
+                )
+            )
+            best_metrics = history[-1]
+            self._save_checkpoint(base_model, best_metrics, weights_path, torch)
+
         history_csv_path = save_history_csv(history, out_dir / "history.csv")
         plot_path = plot_training_history(history, out_dir / "training_curves.png")
         return TrainingSummary(
-            best_epoch=best_epoch,
-            best_val_accuracy=best_val_acc,
+            best_epoch=best_metrics.epoch,
+            best_val_accuracy=best_metrics.val_accuracy,
             weights_path=weights_path,
             history_csv_path=history_csv_path,
             plot_path=plot_path,
             history=history,
-            best_val_loss=saved_best_loss,
-            best_val_f1=best_val_f1,
+            best_val_loss=best_metrics.val_loss,
+            best_val_f1=best_metrics.val_f1,
+        )
+
+    def _fine_tune_on_documents(
+        self,
+        model: Any,
+        proposals: ProposalPatches,
+        val_loader: Any | None,
+        first_epoch: int,
+        device: Any,
+    ) -> list[EpochMetrics]:
+        torch, nn, loader_cls = _require_torch()
+        sampling_weights = compute_balanced_sampling_weights(
+            proposals.labels, proposals.sources
+        )
+        loader = self._build_uint8_loader(
+            images_u8=proposals.images,
+            labels=proposals.labels,
+            batch_size=self._config.batch_size,
+            shuffle=False,
+            device=device,
+            num_workers=self._config.num_workers,
+            torch_mod=torch,
+            loader_cls=loader_cls,
+            augment=self._config.augment_train,
+            seed=self._config.seed,
+            sampler=torch.utils.data.WeightedRandomSampler(
+                torch.from_numpy(sampling_weights), num_samples=len(sampling_weights)
+            ),
+        )
+        optimizer = torch.optim.Adam(
+            model.parameters(),
+            lr=self._config.document_learning_rate,
+            weight_decay=self._config.weight_decay,
+        )
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=self._config.document_epochs
+        )
+        print(
+            f"[documents] Fine-tuning on {len(proposals.labels)} proposal patches "
+            f"for {self._config.document_epochs} epochs",
+            flush=True,
+        )
+        history: list[EpochMetrics] = []
+        for epoch in range(first_epoch, first_epoch + self._config.document_epochs):
+            history.append(
+                self._train_and_validate_epoch(
+                    epoch=epoch,
+                    model=model,
+                    train_loader=loader,
+                    val_loader=val_loader,
+                    criterion=nn.CrossEntropyLoss(
+                        label_smoothing=self._config.label_smoothing
+                    ),
+                    optimizer=optimizer,
+                    device=device,
+                    torch_mod=torch,
+                )
+            )
+            scheduler.step()
+        return history
+
+    def _train_and_validate_epoch(
+        self,
+        epoch: int,
+        model: Any,
+        train_loader: Any,
+        val_loader: Any | None,
+        criterion: Any,
+        optimizer: Any,
+        device: Any,
+        torch_mod: Any,
+    ) -> EpochMetrics:
+        learning_rate = float(optimizer.param_groups[0]["lr"])
+        train_loss, train_acc, _, _, _ = self._run_epoch(
+            model, train_loader, criterion, optimizer, device, torch_mod
+        )
+        val_loss, val_acc, val_f1 = train_loss, train_acc, 0.0
+        if val_loader is not None:
+            val_loss, val_acc, _, _, val_f1 = self._run_epoch(
+                model, val_loader, criterion, None, device, torch_mod
+            )
+        total_epochs = self._config.epochs + self._config.document_epochs
+        print(
+            f"Epoch {epoch:02d}/{total_epochs:02d} | "
+            f"lr={learning_rate:.6f} | "
+            f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} | "
+            f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} val_f1={val_f1:.4f}",
+            flush=True,
+        )
+        return EpochMetrics(
+            epoch=epoch,
+            train_loss=train_loss,
+            train_accuracy=train_acc,
+            val_loss=val_loss,
+            val_accuracy=val_acc,
+            val_f1=val_f1,
+            learning_rate=learning_rate,
+        )
+
+    def _save_checkpoint(
+        self, model: Any, metrics: EpochMetrics, weights_path: Path, torch_mod: Any
+    ) -> None:
+        torch_mod.save(
+            {
+                "model_state_dict": model.state_dict(),
+                "epoch": metrics.epoch,
+                "val_accuracy": metrics.val_accuracy,
+                "val_loss": metrics.val_loss,
+                "val_f1": metrics.val_f1,
+                "patch_size": list(self._config.patch_size),
+            },
+            weights_path,
         )
 
     def evaluate_patches(
@@ -1365,34 +1541,27 @@ class TextRegionCNNTrainer:
             negative_patches=neg_count,
         )
 
-    def _add_proposal_patches(
-        self,
-        images: np.ndarray,
-        labels: np.ndarray,
-        samples: list[DatasetSample],
-        split: str,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def _mine_proposals(
+        self, samples: list[DatasetSample], split: str
+    ) -> ProposalPatches | None:
         selected = [
             sample
             for sample in samples
             if sample.source in self._config.proposal_sources
         ]
         if not selected:
-            return images, labels
-        mined_images, mined_labels = self._proposal_miner.mine_patches(
-            selected, self._config.proposal_min_line_fit, self._config.io_workers
+            return None
+        proposals = self._proposal_miner.mine_patches(
+            selected, self._config.proposal_label_rule, self._config.io_workers
         )
-        positive_count = int(mined_labels.sum())
+        positive_count = int(proposals.labels.sum())
         print(
-            f"[{split}-proposals] {len(mined_labels)} patches "
-            f"(pos={positive_count}, neg={len(mined_labels) - positive_count}) "
+            f"[{split}-proposals] {len(proposals.labels)} patches "
+            f"(pos={positive_count}, neg={len(proposals.labels) - positive_count}) "
             f"from {len(selected)} images",
             flush=True,
         )
-        return (
-            np.concatenate((images, mined_images)),
-            np.concatenate((labels, mined_labels)),
-        )
+        return proposals
 
     def _compute_class_weights_tensor(
         self,
@@ -1422,6 +1591,7 @@ class TextRegionCNNTrainer:
         loader_cls: Any,
         augment: bool = False,
         seed: int = 42,
+        sampler: Any | None = None,
     ) -> Any:
         tensor_x = torch_mod.from_numpy(images_u8)
         tensor_y = torch_mod.from_numpy(labels)
@@ -1435,6 +1605,7 @@ class TextRegionCNNTrainer:
             ),
             batch_size=batch_size,
             shuffle=shuffle,
+            sampler=sampler,
             num_workers=num_workers,
             pin_memory=(device.type == "cuda"),
         )

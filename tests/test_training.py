@@ -17,10 +17,13 @@ from src.evaluation.dataset import DatasetSample, TextAnnotation
 from src.pipeline.config_loader import deep_merge_dicts, load_merged_config
 from src.pipeline.train_text_cnn import (
     EpochMetrics,
+    ProposalLabelRule,
+    ProposalPatches,
     ProposalPatchMiner,
     TextPatchDatasetBuilder,
     TextRegionCNNTrainer,
     TrainingConfig,
+    compute_balanced_sampling_weights,
     compute_line_fits,
     compute_overlap_shares,
     load_dataset_splits_from_config,
@@ -527,12 +530,16 @@ class _RecordingMiner:
         self.mined_sources: list[list[str]] = []
 
     def mine_patches(
-        self, samples: list[DatasetSample], min_line_fit: float, io_workers: int
-    ) -> tuple[np.ndarray, np.ndarray]:
+        self,
+        samples: list[DatasetSample],
+        label_rule: ProposalLabelRule,
+        io_workers: int,
+    ) -> ProposalPatches:
         self.mined_sources.append([sample.source for sample in samples])
-        return (
-            np.zeros((3, 1, 32, 64), dtype=np.uint8),
-            np.array([0, 0, 1], dtype=np.int64),
+        return ProposalPatches(
+            images=np.zeros((3, 1, 32, 64), dtype=np.uint8),
+            labels=np.array([0, 0, 1], dtype=np.int64),
+            sources=np.array(["funsd"] * 3),
         )
 
 
@@ -565,13 +572,56 @@ class ProposalPatchMinerTests(unittest.TestCase):
                 preprocessors=[],
                 proposal_detector=_FixedBoxDetector([text_box, background_box]),
             )
-            images, labels = miner.mine_patches(
-                [sample], min_line_fit=0.5, io_workers=2
+            patches = miner.mine_patches(
+                [replace(sample, source="funsd")], ProposalLabelRule(), io_workers=2
             )
 
-        self.assertEqual(labels.tolist(), [1, 0])
-        self.assertEqual(images.shape, (2, 1, 32, 64))
-        self.assertEqual(images.dtype, np.uint8)
+        self.assertEqual(patches.labels.tolist(), [1, 0])
+        self.assertEqual(patches.sources.tolist(), ["funsd", "funsd"])
+        self.assertEqual(patches.images.shape, (2, 1, 32, 64))
+        self.assertEqual(patches.images.dtype, np.uint8)
+
+    def test_label_rule_leaves_out_ambiguous_and_untrusted_proposals(self) -> None:
+        rule = ProposalLabelRule(
+            min_line_fit=0.5,
+            max_background_fit=0.3,
+            text_only_sources=("sroie2019",),
+        )
+
+        self.assertEqual(rule.label_of(0.5, "funsd"), 1)
+        self.assertIsNone(rule.label_of(0.4, "funsd"))
+        self.assertEqual(rule.label_of(0.3, "funsd"), 0)
+        self.assertEqual(rule.label_of(0.9, "sroie2019"), 1)
+        self.assertIsNone(rule.label_of(0.0, "sroie2019"))
+
+    def test_miner_skips_proposals_without_a_label(self) -> None:
+        text_box = BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60)
+        background_box = BoundingBox(x_min=150, y_min=80, x_max=220, y_max=110)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sample = _write_synthetic_sample(
+                Path(tmp_dir), "doc_01", "HCMUTE", text_box
+            )
+            miner = ProposalPatchMiner(
+                preprocessors=[],
+                proposal_detector=_FixedBoxDetector([text_box, background_box]),
+            )
+            patches = miner.mine_patches(
+                [replace(sample, source="sroie2019")],
+                ProposalLabelRule(text_only_sources=("sroie2019",)),
+                io_workers=1,
+            )
+
+        self.assertEqual(patches.labels.tolist(), [1])
+
+    def test_sampling_weights_balance_classes_then_sources(self) -> None:
+        labels = np.array([1, 1, 1, 1, 0, 0, 0])
+        sources = np.array(
+            ["funsd", "sroie2019", "sroie2019", "sroie2019"] + ["funsd"] * 3
+        )
+
+        weights = compute_balanced_sampling_weights(labels, sources)
+
+        np.testing.assert_allclose(weights, [1 / 2] + [1 / 6] * 3 + [1 / 3] * 3)
 
     def test_miner_compares_proposals_in_the_source_frame(self) -> None:
         text_box = BoundingBox(x_min=20, y_min=25, x_max=130, y_max=60)
@@ -597,22 +647,44 @@ class ProposalPatchMinerTests(unittest.TestCase):
             miner = ProposalPatchMiner(
                 preprocessors=[], proposal_detector=_FixedBoxDetector([box])
             )
-            images, labels = miner.mine_patches(
-                [sample], min_line_fit=0.5, io_workers=1
-            )
+            patches = miner.mine_patches([sample], ProposalLabelRule(), io_workers=1)
 
-        self.assertEqual(images.shape, (0, 1, 32, 64))
-        self.assertEqual(labels.shape, (0,))
+        self.assertEqual(patches.images.shape, (0, 1, 32, 64))
+        self.assertEqual(patches.labels.shape, (0,))
 
     def test_training_config_reads_and_validates_proposal_settings(self) -> None:
         config = TrainingConfig.from_config_dict(
-            {"training": {"proposal_sources": ["funsd"], "proposal_min_line_fit": 0.6}}
+            {
+                "training": {
+                    "proposal_sources": ["funsd", "sroie2019"],
+                    "proposal_min_line_fit": 0.6,
+                    "proposal_max_background_fit": 0.2,
+                    "proposal_text_only_sources": ["sroie2019"],
+                    "document_epochs": 3,
+                    "document_learning_rate": 0.0002,
+                }
+            }
         )
 
-        self.assertEqual(config.proposal_sources, ("funsd",))
-        self.assertEqual(config.proposal_min_line_fit, 0.6)
+        self.assertEqual(config.proposal_sources, ("funsd", "sroie2019"))
+        self.assertEqual(
+            config.proposal_label_rule,
+            ProposalLabelRule(
+                min_line_fit=0.6,
+                max_background_fit=0.2,
+                text_only_sources=("sroie2019",),
+            ),
+        )
+        self.assertEqual(config.document_epochs, 3)
+        self.assertEqual(config.document_learning_rate, 0.0002)
         with self.assertRaises(ValueError):
             TrainingConfig(proposal_min_line_fit=0.0)
+        with self.assertRaises(ValueError):
+            TrainingConfig(proposal_min_line_fit=0.5, proposal_max_background_fit=0.5)
+        with self.assertRaises(ValueError):
+            TrainingConfig(document_epochs=-1)
+        with self.assertRaises(ValueError):
+            TrainingConfig(document_learning_rate=0.0)
 
     @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
     def test_trainer_mines_only_the_configured_sources(self) -> None:
@@ -644,6 +716,47 @@ class ProposalPatchMinerTests(unittest.TestCase):
 
         self.assertEqual(miner.mined_sources, [["funsd"], ["funsd"]])
         self.assertIn("[train-proposals] 3 patches (pos=1, neg=2)", output.getvalue())
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed")
+    def test_trainer_finishes_on_document_proposals_and_saves_the_last_epoch(
+        self,
+    ) -> None:
+        import torch
+
+        box = BoundingBox(x_min=20, y_min=25, x_max=120, y_max=60)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            form = replace(
+                _write_synthetic_sample(root, "form", "TEXT", box), source="funsd"
+            )
+            trainer = TextRegionCNNTrainer(
+                config=TrainingConfig(
+                    epochs=1,
+                    batch_size=2,
+                    negatives_per_image=0,
+                    hard_negatives_per_image=0,
+                    device="cpu",
+                    proposal_sources=("funsd",),
+                    document_epochs=2,
+                    document_learning_rate=0.0002,
+                ),
+                proposal_miner=_RecordingMiner(),
+            )
+            with (
+                patch("src.pipeline.train_text_cnn.plot_training_history"),
+                redirect_stdout(io.StringIO()),
+            ):
+                summary = trainer.train([form], [form], root / "outputs")
+            checkpoint = torch.load(summary.weights_path, weights_only=True)
+
+        self.assertEqual([item.epoch for item in summary.history], [1, 2, 3])
+        self.assertAlmostEqual(summary.history[1].learning_rate, 0.0002)
+        self.assertLess(
+            summary.history[2].learning_rate, summary.history[1].learning_rate
+        )
+        self.assertEqual(checkpoint["epoch"], 3)
+        self.assertEqual(summary.best_epoch, 3)
+        self.assertEqual(summary.best_val_loss, summary.history[-1].val_loss)
 
 
 class TextRegionCNNTrainerTests(unittest.TestCase):
