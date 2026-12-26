@@ -5,6 +5,7 @@ import numpy as np
 
 from src.core.image_utils import ensure_uint8, to_float32
 from src.preprocessing.base import LuminancePreprocessor
+from src.preprocessing.denoise import GaussianDenoisePreprocessor
 
 
 class WienerDeblurPreprocessor(LuminancePreprocessor):
@@ -110,6 +111,7 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
         impulse_ratio_threshold: float = 0.003,
         measurement_long_side: int = 1000,
         gaussian_noise_sigma_threshold: float = 2.0,
+        gaussian_denoise_sigma: float = 0.5,
     ) -> None:
         if blur_sharpness_threshold <= 0.0:
             raise ValueError("blur_sharpness_threshold must be > 0")
@@ -125,6 +127,9 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
             raise ValueError("measurement_long_side must be > 0")
         self._measurement_long_side = measurement_long_side
         self._noise_sigma_threshold = gaussian_noise_sigma_threshold
+        self._gaussian_denoiser = GaussianDenoisePreprocessor(
+            sigma=gaussian_denoise_sigma
+        )
         self._blur_threshold = blur_sharpness_threshold
         self._deblur_sigma = deblur_sigma
         self._deblur_weight_k = deblur_weight_k
@@ -143,7 +148,7 @@ class AdaptiveBlurSharpnessPreprocessor(LuminancePreprocessor):
 
         measured_channel = self._downscale_for_measurement(float_channel)
         if self._estimate_noise_sigma(measured_channel) >= self._noise_sigma_threshold:
-            return cv2.medianBlur(channel, self._denoise_kernel_size)
+            return self._gaussian_denoiser.process(channel)
 
         if self._measure_sharpness(measured_channel) < self._blur_threshold:
             blurred = cv2.GaussianBlur(

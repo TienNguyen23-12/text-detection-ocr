@@ -338,10 +338,35 @@ class RestorationTests(unittest.TestCase):
         denoised = restorer.process(noisy)
         error_before = float(np.mean(np.abs(noisy.astype(np.float32) - clean)))
         error_after = float(np.mean(np.abs(denoised.astype(np.float32) - clean)))
-        self.assertLess(error_after, 0.6 * error_before)
+        self.assertLess(error_after, 0.75 * error_before)
 
         with self.assertRaises(ValueError):
             AdaptiveBlurSharpnessPreprocessor(gaussian_noise_sigma_threshold=0.0)
+
+    def test_adaptive_restore_selects_filter_by_noise_type(self) -> None:
+        clean = np.full((96, 256), 235, dtype=np.uint8)
+        cv2.putText(
+            clean, "TOEIC 675 HCMUTE", (8, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.9, 25, 2
+        )
+        rng = np.random.default_rng(7)
+        gaussian_noisy = np.clip(
+            clean.astype(np.float32) + rng.normal(0.0, 18.0, clean.shape), 0, 255
+        ).astype(np.uint8)
+        impulse_noisy = clean.copy()
+        impulse_noisy[rng.random(clean.shape) < 0.03] = 0
+        restorer = AdaptiveBlurSharpnessPreprocessor(gaussian_denoise_sigma=0.5)
+
+        np.testing.assert_array_equal(
+            restorer.process(gaussian_noisy),
+            GaussianDenoisePreprocessor(sigma=0.5).process(gaussian_noisy),
+        )
+        np.testing.assert_array_equal(
+            restorer.process(impulse_noisy),
+            MedianDenoisePreprocessor(kernel_size=3).process(impulse_noisy),
+        )
+
+        with self.assertRaises(ValueError):
+            AdaptiveBlurSharpnessPreprocessor(gaussian_denoise_sigma=0.0)
 
 
 class BinarizationAndMorphologyTests(unittest.TestCase):

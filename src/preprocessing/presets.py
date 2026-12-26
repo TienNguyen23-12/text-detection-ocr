@@ -19,6 +19,7 @@ def build_default_dip_preprocessors() -> list[BasePreprocessor]:
             deblur_sigma=1.0,
             deblur_weight_k=0.85,
             gaussian_noise_sigma_threshold=2.0,
+            gaussian_denoise_sigma=0.5,
         ),
         ClaheContrastPreprocessor(
             clip_limit=1.5, tile_grid_size=(8, 8), skip_local_dynamic_range=85.0
